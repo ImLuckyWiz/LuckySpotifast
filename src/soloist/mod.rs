@@ -6,6 +6,7 @@ mod owned;
 #[cfg(target_os = "linux")]
 mod priority;
 mod protocol;
+pub mod quality;
 mod redact;
 mod volume;
 use crate::{
@@ -161,6 +162,8 @@ pub enum Update {
     UpdateFailed,
     /// A new build kept crashing, and Soloist went back to the one before.
     RolledBack,
+    /// The format Soloist logged for a file it opened, or `None` once it stops.
+    Stream(Option<quality::Stream>),
     /// Soloist logged its first Connect cluster message: it has registered
     /// with Spotify, so the device list can name it now.
     Registered,
@@ -241,6 +244,7 @@ pub struct Config {
     pub notify: Notify,
     pub audio_config: crate::player::EngineConfig,
     pub output_volume: OutputVolume,
+    pub prefs: quality::Prefs,
 }
 
 async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -> Result<()> {
@@ -253,6 +257,7 @@ async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -
         notify,
         audio_config,
         output_volume,
+        prefs,
     } = args;
     ensure!(install::supported(), Failure::Unsupported);
     notify(Update::Status(Status::Starting));
@@ -359,6 +364,7 @@ async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -
                 client: &client,
                 audio_config: &audio_config,
                 output_volume: &output_volume,
+                prefs,
             },
             stopped.clone(),
         )
@@ -515,6 +521,7 @@ struct Player<'a> {
     client: &'a Client,
     audio_config: &'a crate::player::EngineConfig,
     output_volume: &'a OutputVolume,
+    prefs: quality::Prefs,
 }
 struct CancelDownload(tokio::task::AbortHandle);
 impl Drop for CancelDownload {
@@ -534,12 +541,17 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         client,
         audio_config,
         output_volume,
+        prefs,
     } = player;
     for file in ["ws.addr", "ws.port"] {
         let _ = tokio::fs::remove_file(data.join(file)).await;
     }
     let (builds, account) = (root.to_owned(), data.to_owned());
-    let _ = tokio::task::spawn_blocking(move || reclaim(&builds, &account)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        reclaim(&builds, &account);
+        quality::apply(&account, &prefs);
+    })
+    .await;
     // PipeWire can run beside PulseAudio with no audio of its own (#1217).
     #[cfg(target_os = "linux")]
     let server = audio::Server::probe().await;
@@ -872,6 +884,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
     exit_guard::watch(None);
     drop(bridge);
     notify(Update::Audio(false));
+    notify(Update::Stream(None));
     result
 }
 
@@ -1044,6 +1057,7 @@ async fn copy_output(
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let mut lines = tokio::io::BufReader::new(stream).lines();
+    let mut reader = quality::Reader::default();
     let mut registered = false;
     while let Ok(Some(line)) = lines.next_line().await {
         let line = plain(&line);
@@ -1053,6 +1067,9 @@ async fn copy_output(
         if !registered && line.contains(REGISTERED_LINE) {
             registered = true;
             (watch.notify)(Update::Registered);
+        }
+        if let Some(stream) = reader.line(&line) {
+            (watch.notify)(Update::Stream(Some(stream)));
         }
         let line = format!("{}\n", redaction.line(&line));
         let mut file = file.lock().await;
@@ -1161,7 +1178,11 @@ mod tests {
                   \x1b[32mapi: websocket server listening on 127.0.0.1:50389\x1b[0m\n\
                   logged in as listener\n\
                   websocket: received message with ident: hm://connect-state/v1/cluster\n\
-                  websocket: received message with ident: hm://connect-state/v1/cluster\n",
+                  websocket: received message with ident: hm://connect-state/v1/cluster\n\
+                  \ttrack_uri: spotify:track:a\n\
+                  \tcodec: flac\n\
+                  \tbitrate: 1400000 bits/s\n\
+                  \tsample rate: 44100 Hz\n",
             )
             .await
             .unwrap();
@@ -1180,6 +1201,10 @@ mod tests {
             .filter(|update| matches!(update, Update::Registered))
             .count();
         assert_eq!(registered, 1, "registration is reported once");
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Update::Stream(Some(stream)) if stream.uri == "spotify:track:a" && stream.codec == "flac"
+        )));
     }
     /// `run` wraps its failures in context; the interface has to see through it.
     #[test]
@@ -1513,6 +1538,7 @@ mod tests {
             }),
             audio_config,
             output_volume: OutputVolume::default(),
+            prefs: quality::Prefs::default(),
         });
         let result = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(event) = receive.recv().await {
