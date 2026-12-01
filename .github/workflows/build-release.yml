@@ -68,3 +68,58 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-linux:
+    name: Build Linux x64
+    runs-on: ubuntu-latest
+    env:
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libxkbcommon-dev \
+            libwayland-dev libgl1-mesa-dev cmake ninja-build libclang-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Compile Spotifast Release
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Package Linux Binary and Tarball
+        run: |
+          mkdir -p dist/pkg
+          cp target/x86_64-unknown-linux-gnu/release/spotifast dist/LuckySpotifast-linux-x64
+          cp target/x86_64-unknown-linux-gnu/release/spotifast dist/pkg/LuckySpotifast
+          cp README.md LICENSE dist/pkg/
+          tar -czf dist/LuckySpotifast-linux-x64.tar.gz -C dist/pkg LuckySpotifast README.md LICENSE
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuckySpotifast-linux-x64
+          path: |
+            dist/LuckySpotifast-linux-x64
+            dist/LuckySpotifast-linux-x64.tar.gz
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/LuckySpotifast-linux-x64
+            dist/LuckySpotifast-linux-x64.tar.gz
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
