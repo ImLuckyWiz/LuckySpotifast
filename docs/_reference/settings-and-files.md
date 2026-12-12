@@ -100,7 +100,9 @@ sign-in on restart, check that `xdg-desktop-portal` has a Secret backend for
 your desktop. A Flatpak that remembered a sign-in in the keyring asks for it
 once more. An unavailable or locked store
 produces an error without blocking the interface. A new sign-in can still be
-used for this session, with no new plaintext fallback file.
+used for this session, with no new plaintext fallback file. So can a Soloist
+key: Spotifast says it could not save it, plays with it until it quits, and
+asks for it again after a restart.
 
 On Windows, grants are saved with Enterprise persistence, which survives a
 restart. Since 0.13.2, if Credential Manager refuses that, or keeps the grant
@@ -495,7 +497,7 @@ a normal, narrow, or wide sidebar and collapsed artwork for matching captures.
 `shuffle-selected` and `shuffle-started` capture the selected-mode and
 playback-started outcomes of a collection Shuffle click. `update` shows a sample
 update badge for checking its layout. `update-aur`, `update-homebrew`,
-`update-copr`, `update-nixos`, `update-deb`, `update-rpm`, `update-flatpak` and
+`update-apt`, `update-copr`, `update-nixos`, `update-deb`, `update-flatpak` and
 `update-appimage` open the update window of a copy that can't update itself,
 installed that way. `update-ready` opens it with a download ready to install,
 and `settings-updates` filters Settings down to **Update automatically**. `personal-app` shows the introduction to
