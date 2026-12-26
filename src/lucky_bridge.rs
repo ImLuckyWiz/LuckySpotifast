@@ -9,7 +9,7 @@
 //!    Se conecta automáticamente en segundo plano a `ws://127.0.0.1:8765/spotifast`
 //!    (o `SPOTIFAST_WS_URL` / `SPOTIFAST_HUB_URL`) para sincronizar con herramientas de streaming.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
@@ -117,6 +117,10 @@ pub enum CatalogRequest {
         id: String,
         reply: oneshot::Sender<Result<(String, String), String>>,
     },
+    ArtistGenres {
+        id: String,
+        reply: oneshot::Sender<Result<Vec<String>, String>>,
+    },
 }
 
 /// Comando de UI/reproductor procesado en el frame principal de Spotifast.
@@ -195,6 +199,91 @@ pub struct AppBridgeHandle {
     ui_cmd_rx: std_mpsc::Receiver<UiCommand>,
     event_tx: mpsc::UnboundedSender<BridgeEvent>,
     connect_generation: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    pcm: Arc<PcmController>,
+}
+
+#[cfg(target_os = "linux")]
+pub fn bridge_socket_path() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir).join("luckyspotifast-bridge.sock");
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    std::env::temp_dir().join(format!("luckyspotifast-bridge-{uid}.sock"))
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AppBridgeHandle {
+    fn drop(&mut self) {
+        self.pcm.close();
+        let _ = std::fs::remove_file(bridge_socket_path());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct PcmController {
+    tap: Arc<crate::vis::AudioTap>,
+    ring: Arc<std::sync::Mutex<Option<Arc<crate::radio_pcm::Ring>>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PcmController {
+    fn new(tap: Arc<crate::vis::AudioTap>) -> Arc<Self> {
+        Arc::new(Self {
+            tap,
+            ring: Arc::new(std::sync::Mutex::new(None)),
+        })
+    }
+
+    fn open(&self) -> Result<Value, String> {
+        let mut guard = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+        let ring = match guard.as_ref() {
+            Some(existing) if existing.path().exists() => Arc::clone(existing),
+            _ => {
+                // Drop old ring before recreating the same path so Drop doesn't unlink the new file.
+                self.tap.set_radio_shm(None);
+                *guard = None;
+                let created = Arc::new(
+                    crate::radio_pcm::Ring::create(crate::radio_pcm::default_path())
+                        .map_err(|e| format!("failed to create PCM SHM ring: {e}"))?,
+                );
+                self.tap.set_radio_shm(Some(Arc::clone(&created)));
+                *guard = Some(Arc::clone(&created));
+                created
+            }
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "path": ring.path().to_string_lossy(),
+            "magic": std::str::from_utf8(&crate::radio_pcm::MAGIC).unwrap_or("LSFPCM01"),
+            "sampleRate": crate::radio_pcm::SAMPLE_RATE,
+            "channels": crate::radio_pcm::CHANNELS,
+            "capacityFrames": crate::radio_pcm::CAPACITY_FRAMES,
+            "format": "f32le",
+            "pid": std::process::id(),
+        }))
+    }
+
+    fn mute(&self, muted: bool, lease_ms: u64) -> Value {
+        crate::radio_pcm::set_mute_lease(muted, lease_ms);
+        serde_json::json!({
+            "ok": true,
+            "muted": crate::radio_pcm::is_muted(),
+        })
+    }
+
+    fn close(&self) -> Value {
+        crate::radio_pcm::clear_mute();
+        self.tap.set_radio_shm(None);
+        *self.ring.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        serde_json::json!({
+            "ok": true,
+            "closed": true,
+        })
+    }
 }
 
 impl AppBridgeHandle {
@@ -415,21 +504,28 @@ pub async fn execute_catalog_search(
 pub fn start(
     waker: fastframe_shell::Waker,
     backend_sender: mpsc::UnboundedSender<crate::backend::Command>,
+    tap: Arc<crate::vis::AudioTap>,
 ) -> AppBridgeHandle {
     let (ui_cmd_tx, ui_cmd_rx) = std_mpsc::channel::<UiCommand>();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
     let connect_generation = Arc::new(AtomicU64::new(0));
+    #[cfg(target_os = "linux")]
+    let pcm = PcmController::new(tap);
+    #[cfg(not(target_os = "linux"))]
+    let _ = tap;
 
     let gen_clone = Arc::clone(&connect_generation);
     let state = Arc::new(RwLock::new(BridgeState::default()));
     let (server_broadcast_tx, _) = broadcast::channel::<String>(128);
-    let (hub_event_tx, hub_event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
+    let (hub_event_tx, hub_event_rx) = mpsc::channel::<BridgeEvent>(256);
 
     let waker_clone = waker.clone();
     let backend_clone = backend_sender.clone();
     let ui_cmd_clone = ui_cmd_tx.clone();
     let state_clone = Arc::clone(&state);
     let bcast_clone = server_broadcast_tx.clone();
+    #[cfg(target_os = "linux")]
+    let pcm_for_thread = Arc::clone(&pcm);
 
     if let Err(err) = std::thread::Builder::new()
         .name("spotifast-bridge".to_string())
@@ -442,33 +538,68 @@ pub fn start(
                     // Tarea 1: Enrutador de eventos y caché en memoria
                     let state_disp = Arc::clone(&state_clone);
                     let bcast_disp = bcast_clone.clone();
+                    let backend_disp = backend_clone.clone();
+                    let genre_cache: Arc<RwLock<HashMap<String, Vec<String>>>> =
+                        Arc::new(RwLock::new(HashMap::new()));
                     rt.spawn(async move {
-                        while let Some(event) = event_rx.recv().await {
-                            let (json_str, is_track, is_prog, is_lyr) = match &event {
-                                BridgeEvent::Track(data) => (
-                                    serde_json::json!({ "event": "track", "data": data }).to_string(),
-                                    Some(data.clone()),
-                                    None,
-                                    None,
-                                ),
-                                BridgeEvent::Progress(data) => (
-                                    serde_json::json!({ "event": "progress", "data": data }).to_string(),
-                                    None,
-                                    Some(data.clone()),
-                                    None,
-                                ),
-                                BridgeEvent::Lyrics(data) => (
-                                    serde_json::json!({ "event": "lyrics", "data": data }).to_string(),
-                                    None,
-                                    None,
-                                    Some(data.clone()),
-                                ),
-                                BridgeEvent::Log(data) => (
-                                    serde_json::json!({ "event": "log", "data": data }).to_string(),
-                                    None,
-                                    None,
-                                    None,
-                                ),
+                        while let Some(mut event) = event_rx.recv().await {
+                            let mut pending_genres: Option<(String, Vec<String>, Vec<String>)> = None;
+
+                            if let BridgeEvent::Track(ref mut data) = event {
+                                let uri = data
+                                    .get("uri")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let artist_ids: Vec<String> = data
+                                    .get("artistIds")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|v| v.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .take(2)
+                                            .map(|s| s.to_string())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+
+                                if !artist_ids.is_empty() {
+                                    let cache = genre_cache.read().await;
+                                    let mut cached_genres: Vec<String> = Vec::new();
+                                    let mut missing_ids: Vec<String> = Vec::new();
+                                    for id in &artist_ids {
+                                        if let Some(gs) = cache.get(id) {
+                                            for g in gs {
+                                                if !cached_genres.contains(g) {
+                                                    cached_genres.push(g.clone());
+                                                }
+                                            }
+                                        } else if !missing_ids.contains(id) {
+                                            missing_ids.push(id.clone());
+                                        }
+                                    }
+                                    drop(cache);
+
+                                    if !cached_genres.is_empty() {
+                                        if let Some(obj) = data.as_object_mut() {
+                                            obj.insert(
+                                                "genres".to_string(),
+                                                serde_json::json!(cached_genres),
+                                            );
+                                        }
+                                    }
+                                    if !missing_ids.is_empty() && !uri.is_empty() {
+                                        pending_genres = Some((uri, artist_ids, missing_ids));
+                                    }
+                                }
+                            }
+
+                            let (is_track, is_prog, is_lyr) = match &event {
+                                BridgeEvent::Track(data) => (Some(data.clone()), None, None),
+                                BridgeEvent::Progress(data) => (None, Some(data.clone()), None),
+                                BridgeEvent::Lyrics(data) => (None, None, Some(data.clone())),
+                                BridgeEvent::Log(_) => (None, None, None),
                             };
 
                             // Actualiza estado en memoria
@@ -486,10 +617,116 @@ pub fn start(
                             }
 
                             // Transmite a clientes conectados al servidor LAN
-                            let _ = bcast_disp.send(json_str);
+                            if bcast_disp.receiver_count() > 0 {
+                                let json_str = match &event {
+                                    BridgeEvent::Track(data) => {
+                                        serde_json::json!({ "event": "track", "data": data }).to_string()
+                                    }
+                                    BridgeEvent::Progress(data) => {
+                                        serde_json::json!({ "event": "progress", "data": data }).to_string()
+                                    }
+                                    BridgeEvent::Lyrics(data) => {
+                                        serde_json::json!({ "event": "lyrics", "data": data }).to_string()
+                                    }
+                                    BridgeEvent::Log(data) => {
+                                        serde_json::json!({ "event": "log", "data": data }).to_string()
+                                    }
+                                };
+                                let _ = bcast_disp.send(json_str);
+                            }
 
-                            // Reenvía al cliente saliente de streaming
-                            let _ = hub_event_tx.send(event);
+                            // Reenvía al cliente saliente de streaming (descarta si el hub está desconectado/lento)
+                            let _ = hub_event_tx.try_send(event);
+
+                            if let Some((uri, artist_ids, missing_ids)) = pending_genres {
+                                let cache_bg = Arc::clone(&genre_cache);
+                                let backend_bg = backend_disp.clone();
+                                let state_bg = Arc::clone(&state_disp);
+                                let bcast_bg = bcast_disp.clone();
+                                tokio::spawn(async move {
+                                    for id in missing_ids {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if backend_bg
+                                            .send(crate::backend::Command::LuckyBridge(
+                                                CatalogRequest::ArtistGenres {
+                                                    id: id.clone(),
+                                                    reply: reply_tx,
+                                                },
+                                            ))
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        let genres = match tokio::time::timeout(
+                                            Duration::from_secs(3),
+                                            reply_rx,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(Ok(g))) => g,
+                                            _ => Vec::new(),
+                                        };
+                                        let mut cache = cache_bg.write().await;
+                                        if cache.len() >= 512 {
+                                            cache.clear();
+                                        }
+                                        cache.insert(id, genres);
+                                    }
+
+                                    let merged = {
+                                        let cache = cache_bg.read().await;
+                                        let mut out: Vec<String> = Vec::new();
+                                        for id in &artist_ids {
+                                            if let Some(gs) = cache.get(id) {
+                                                for g in gs {
+                                                    if !out.contains(g) {
+                                                        out.push(g.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        out
+                                    };
+
+                                    let updated = {
+                                        let mut s = state_bg.write().await;
+                                        if let Some(ref mut lt) = s.last_track {
+                                            let same_uri = lt
+                                                .get("uri")
+                                                .and_then(|v| v.as_str())
+                                                == Some(uri.as_str());
+                                            let has_genres = lt
+                                                .get("genres")
+                                                .and_then(|v| v.as_array())
+                                                .is_some_and(|a| !a.is_empty());
+                                            if same_uri && (!merged.is_empty() || !has_genres) {
+                                                if let Some(obj) = lt.as_object_mut() {
+                                                    obj.insert(
+                                                        "genres".to_string(),
+                                                        serde_json::json!(merged),
+                                                    );
+                                                }
+                                                Some(lt.clone())
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    };
+
+                                    if let Some(data) = updated {
+                                        if bcast_bg.receiver_count() > 0 {
+                                            let msg = serde_json::json!({
+                                                "event": "track",
+                                                "data": data,
+                                            })
+                                            .to_string();
+                                            let _ = bcast_bg.send(msg);
+                                        }
+                                    }
+                                });
+                            }
                         }
                     });
 
@@ -499,8 +736,23 @@ pub fn start(
                     let srv_waker = waker_clone.clone();
                     let srv_state = Arc::clone(&state_clone);
                     let srv_bcast = bcast_clone.clone();
+                    #[cfg(target_os = "linux")]
+                    let srv_pcm = Arc::clone(&pcm_for_thread);
+                    #[cfg(target_os = "linux")]
+                    let cli_pcm = Some(Arc::clone(&pcm_for_thread));
+                    #[cfg(not(target_os = "linux"))]
+                    let cli_pcm: Option<()> = None;
                     rt.spawn(async move {
-                        run_server(srv_state, srv_bcast, srv_backend, srv_uicmd, srv_waker).await;
+                        run_server(
+                            srv_state,
+                            srv_bcast,
+                            srv_backend,
+                            srv_uicmd,
+                            srv_waker,
+                            #[cfg(target_os = "linux")]
+                            srv_pcm,
+                        )
+                        .await;
                     });
 
                     // Tarea 3: Cliente saliente de streaming
@@ -510,6 +762,7 @@ pub fn start(
                         ui_cmd_clone,
                         hub_event_rx,
                         gen_clone,
+                        cli_pcm,
                     ));
                 }
                 Err(err) => {
@@ -525,6 +778,8 @@ pub fn start(
         ui_cmd_rx,
         event_tx,
         connect_generation,
+        #[cfg(target_os = "linux")]
+        pcm,
     }
 }
 
@@ -536,7 +791,59 @@ async fn run_server(
     backend_sender: mpsc::UnboundedSender<crate::backend::Command>,
     ui_cmd_tx: std_mpsc::Sender<UiCommand>,
     waker: fastframe_shell::Waker,
+    #[cfg(target_os = "linux")] pcm: Arc<PcmController>,
 ) {
+    #[cfg(target_os = "linux")]
+    {
+        let sock_path = bridge_socket_path();
+        let _ = std::fs::remove_file(&sock_path);
+        match tokio::net::UnixListener::bind(&sock_path) {
+            Ok(unix_listener) => {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+                log::info!("[lucky_bridge] Servidor Unix socket iniciado en {}", sock_path.display());
+                let u_state = Arc::clone(&state);
+                let u_bcast = broadcast_tx.clone();
+                let u_backend = backend_sender.clone();
+                let u_uicmd = ui_cmd_tx.clone();
+                let u_waker = waker.clone();
+                let u_pcm = Arc::clone(&pcm);
+                tokio::spawn(async move {
+                    loop {
+                        match unix_listener.accept().await {
+                            Ok((stream, _addr)) => {
+                                let s_state = Arc::clone(&u_state);
+                                let s_bcast = u_bcast.clone();
+                                let s_backend = u_backend.clone();
+                                let s_uicmd = u_uicmd.clone();
+                                let s_waker = u_waker.clone();
+                                let s_pcm = Arc::clone(&u_pcm);
+                                tokio::spawn(async move {
+                                    handle_incoming_unix(
+                                        stream,
+                                        s_bcast,
+                                        s_state,
+                                        s_backend,
+                                        s_uicmd,
+                                        s_waker,
+                                        s_pcm,
+                                    )
+                                    .await;
+                                });
+                            }
+                            Err(e) => {
+                                log::debug!("[lucky_bridge] Error aceptando conexion unix: {e}");
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                log::warn!("[lucky_bridge] No se pudo iniciar Unix socket {}: {e}", sock_path.display());
+            }
+        }
+    }
+
     let listen_addr = std::env::var("SPOTIFAST_LISTEN_ADDR").unwrap_or_else(|_| {
         let port = std::env::var("SPOTIFAST_PORT").unwrap_or_else(|_| "8766".to_string());
         format!("0.0.0.0:{port}")
@@ -561,8 +868,20 @@ async fn run_server(
                 let s_backend = backend_sender.clone();
                 let s_uicmd = ui_cmd_tx.clone();
                 let s_waker = waker.clone();
+                #[cfg(target_os = "linux")]
+                let s_pcm = Arc::clone(&pcm);
                 tokio::spawn(async move {
-                    handle_incoming_connection(stream, s_bcast, s_state, s_backend, s_uicmd, s_waker).await;
+                    handle_incoming_connection(
+                        stream,
+                        s_bcast,
+                        s_state,
+                        s_backend,
+                        s_uicmd,
+                        s_waker,
+                        #[cfg(target_os = "linux")]
+                        s_pcm,
+                    )
+                    .await;
                 });
             }
             Err(e) => {
@@ -579,35 +898,146 @@ async fn handle_incoming_connection(
     backend_sender: mpsc::UnboundedSender<crate::backend::Command>,
     ui_cmd_tx: std_mpsc::Sender<UiCommand>,
     waker: fastframe_shell::Waker,
+    #[cfg(target_os = "linux")] pcm: Arc<PcmController>,
 ) {
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 4096];
     let n = match stream.peek(&mut buf).await {
         Ok(n) if n > 0 => n,
         _ => return,
     };
-    let peeked = String::from_utf8_lossy(&buf[..n]);
+    let is_ws = String::from_utf8_lossy(&buf[..n])
+        .to_ascii_lowercase()
+        .contains("upgrade: websocket");
+    handle_incoming_stream(
+        stream,
+        is_ws,
+        broadcast_tx,
+        state,
+        backend_sender,
+        ui_cmd_tx,
+        waker,
+        #[cfg(target_os = "linux")]
+        pcm,
+    )
+    .await;
+}
 
-    if peeked.to_ascii_lowercase().contains("upgrade: websocket") {
+#[cfg(target_os = "linux")]
+async fn handle_incoming_unix(
+    stream: tokio::net::UnixStream,
+    broadcast_tx: broadcast::Sender<String>,
+    state: Arc<RwLock<BridgeState>>,
+    backend_sender: mpsc::UnboundedSender<crate::backend::Command>,
+    ui_cmd_tx: std_mpsc::Sender<UiCommand>,
+    waker: fastframe_shell::Waker,
+    pcm: Arc<PcmController>,
+) {
+    use std::os::unix::io::AsRawFd;
+    let mut buf = [0u8; 4096];
+    let n = loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        match stream.try_io(tokio::io::Interest::READABLE, || {
+            let fd = stream.as_raw_fd();
+            let rc = unsafe {
+                libc::recv(
+                    fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    libc::MSG_PEEK,
+                )
+            };
+            if rc < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(rc as usize)
+            }
+        }) {
+            Ok(0) => return,
+            Ok(n) => break n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return,
+        }
+    };
+    let is_ws = String::from_utf8_lossy(&buf[..n])
+        .to_ascii_lowercase()
+        .contains("upgrade: websocket");
+    handle_incoming_stream(
+        stream,
+        is_ws,
+        broadcast_tx,
+        state,
+        backend_sender,
+        ui_cmd_tx,
+        waker,
+        pcm,
+    )
+    .await;
+}
+
+async fn handle_incoming_stream<S>(
+    stream: S,
+    is_ws: bool,
+    broadcast_tx: broadcast::Sender<String>,
+    state: Arc<RwLock<BridgeState>>,
+    backend_sender: mpsc::UnboundedSender<crate::backend::Command>,
+    ui_cmd_tx: std_mpsc::Sender<UiCommand>,
+    waker: fastframe_shell::Waker,
+    #[cfg(target_os = "linux")] pcm: Arc<PcmController>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    if is_ws {
         match tokio_tungstenite::accept_async(stream).await {
             Ok(ws_stream) => {
-                handle_server_websocket(ws_stream, broadcast_tx, backend_sender, ui_cmd_tx, waker).await;
+                #[cfg(target_os = "linux")]
+                let pcm_opt = Some(pcm);
+                #[cfg(not(target_os = "linux"))]
+                let pcm_opt: Option<()> = None;
+                handle_server_websocket(
+                    ws_stream,
+                    broadcast_tx,
+                    backend_sender,
+                    ui_cmd_tx,
+                    waker,
+                    pcm_opt,
+                )
+                .await;
             }
             Err(e) => {
                 log::debug!("[lucky_bridge] Error en handshake WebSocket: {e}");
             }
         }
     } else {
-        handle_http_connection(stream, state, backend_sender, ui_cmd_tx, waker).await;
+        handle_http_connection(
+            stream,
+            state,
+            backend_sender,
+            ui_cmd_tx,
+            waker,
+            #[cfg(target_os = "linux")]
+            pcm,
+        )
+        .await;
     }
 }
 
-async fn handle_server_websocket(
-    ws_stream: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+#[cfg(target_os = "linux")]
+type RpcPcmHandle = Arc<PcmController>;
+#[cfg(not(target_os = "linux"))]
+type RpcPcmHandle = ();
+
+async fn handle_server_websocket<S>(
+    ws_stream: tokio_tungstenite::WebSocketStream<S>,
     broadcast_tx: broadcast::Sender<String>,
     backend_sender: mpsc::UnboundedSender<crate::backend::Command>,
     ui_cmd_tx: std_mpsc::Sender<UiCommand>,
     waker: fastframe_shell::Waker,
-) {
+    pcm: Option<RpcPcmHandle>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (mut ws_write, mut ws_read) = ws_stream.split();
     let mut bcast_rx = broadcast_tx.subscribe();
 
@@ -628,7 +1058,7 @@ async fn handle_server_websocket(
                 let Some(msg_res) = msg_opt else { break };
                 match msg_res {
                     Ok(Message::Text(text)) => {
-                        handle_rpc_message(&text, &mut ws_write, &backend_sender, &ui_cmd_tx, &waker).await;
+                        handle_rpc_message(&text, &mut ws_write, &backend_sender, &ui_cmd_tx, &waker, pcm.as_ref()).await;
                     }
                     Ok(Message::Ping(_)) => {
                         let _ = ws_write.flush().await;
@@ -642,13 +1072,16 @@ async fn handle_server_websocket(
     }
 }
 
-async fn handle_http_connection(
-    mut stream: tokio::net::TcpStream,
+async fn handle_http_connection<S>(
+    mut stream: S,
     state: Arc<RwLock<BridgeState>>,
     backend_sender: mpsc::UnboundedSender<crate::backend::Command>,
     ui_cmd_tx: std_mpsc::Sender<UiCommand>,
     waker: fastframe_shell::Waker,
-) {
+    #[cfg(target_os = "linux")] pcm: Arc<PcmController>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let Some((method, full_path, _headers, body_json)) = read_http_request(&mut stream).await else {
         return;
     };
@@ -662,27 +1095,34 @@ async fn handle_http_connection(
 
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/api") | ("GET", "/api/help") | ("GET", "/api/status") => {
+            let mut endpoints = vec![
+                "GET    /api/now",
+                "GET    /api/lyrics",
+                "GET    /api/queue",
+                "GET    /api/queue/uris",
+                "GET    /api/search?q=...&limit=...",
+                "POST   /api/play (json: { uri?: string, query?: string })",
+                "POST   /api/pause",
+                "POST   /api/toggle",
+                "POST   /api/next",
+                "POST   /api/previous",
+                "POST   /api/seek (json: { positionMs: number })",
+                "GET    /api/volume",
+                "POST   /api/volume (json: { volume: 0.0-1.0 })",
+                "POST   /api/queue (json: { uri?: string, query?: string })",
+                "POST   /api/dequeue (json: { uri: string })",
+                "POST   /api/clear",
+            ];
+            #[cfg(target_os = "linux")]
+            endpoints.extend_from_slice(&[
+                "POST   /api/pcm/open",
+                "POST   /api/pcm/mute (json: { muted: bool, leaseMs?: number })",
+                "POST   /api/pcm/close",
+            ]);
             let info = serde_json::json!({
                 "app": "Spotifast",
                 "status": "running",
-                "endpoints": [
-                    "GET    /api/now",
-                    "GET    /api/lyrics",
-                    "GET    /api/queue",
-                    "GET    /api/queue/uris",
-                    "GET    /api/search?q=...&limit=...",
-                    "POST   /api/play (json: { uri?: string, query?: string })",
-                    "POST   /api/pause",
-                    "POST   /api/toggle",
-                    "POST   /api/next",
-                    "POST   /api/previous",
-                    "POST   /api/seek (json: { positionMs: number })",
-                    "GET    /api/volume",
-                    "POST   /api/volume (json: { volume: 0.0-1.0 })",
-                    "POST   /api/queue (json: { uri?: string, query?: string })",
-                    "POST   /api/dequeue (json: { uri: string })",
-                    "POST   /api/clear"
-                ]
+                "endpoints": endpoints,
             });
             send_http_json(&mut stream, 200, "OK", &info).await;
         }
@@ -690,7 +1130,22 @@ async fn handle_http_connection(
         ("GET", "/api/now") | ("GET", "/api/current") => {
             let live = send_ui_cmd(&ui_cmd_tx, &waker, |reply| UiCommand::GetNowPlaying { reply }).await;
             match live {
-                Ok(val) if !val.is_null() => {
+                Ok(mut val) if !val.is_null() => {
+                    if let Some(obj) = val.as_object_mut() {
+                        let uri = obj.get("uri").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        if let Some(uri) = uri {
+                            let cached_genres = state.read().await.last_track.as_ref().and_then(|lt| {
+                                if lt.get("uri").and_then(|v| v.as_str()) == Some(uri.as_str()) {
+                                    lt.get("genres").filter(|v| v.is_array()).cloned()
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(genres) = cached_genres {
+                                obj.insert("genres".to_string(), genres);
+                            }
+                        }
+                    }
                     send_http_json(&mut stream, 200, "OK", &serde_json::json!({ "ok": true, "track": val })).await;
                 }
                 _ => {
@@ -763,8 +1218,10 @@ async fn handle_http_connection(
                 match resolve_search(&backend_sender, q, None).await {
                     Ok(tracks) if !tracks.is_empty() => {
                         let top = &tracks[0];
-                        let _ = send_ui_cmd(&ui_cmd_tx, &waker, |reply| UiCommand::PlayUri { uri: top.uri.clone(), reply }).await;
-                        send_http_json(&mut stream, 200, "OK", &serde_json::json!({ "ok": true, "played": top })).await;
+                        match send_ui_cmd(&ui_cmd_tx, &waker, |reply| UiCommand::PlayUri { uri: top.uri.clone(), reply }).await {
+                            Ok(_) => send_http_json(&mut stream, 200, "OK", &serde_json::json!({ "ok": true, "played": top })).await,
+                            Err(e) => send_http_json(&mut stream, 500, "Internal Server Error", &serde_json::json!({ "ok": false, "error": e })).await,
+                        }
                     }
                     Ok(_) => {
                         send_http_json(&mut stream, 404, "Not Found", &serde_json::json!({ "ok": false, "error": "No se encontraron resultados" })).await;
@@ -883,8 +1340,10 @@ async fn handle_http_connection(
                 match resolve_search(&backend_sender, q, None).await {
                     Ok(tracks) if !tracks.is_empty() => {
                         let top = &tracks[0];
-                        let _ = send_ui_cmd(&ui_cmd_tx, &waker, |reply| UiCommand::Enqueue { uri: top.uri.clone(), reply }).await;
-                        send_http_json(&mut stream, 200, "OK", &serde_json::json!({ "ok": true, "queued": top })).await;
+                        match send_ui_cmd(&ui_cmd_tx, &waker, |reply| UiCommand::Enqueue { uri: top.uri.clone(), reply }).await {
+                            Ok(_) => send_http_json(&mut stream, 200, "OK", &serde_json::json!({ "ok": true, "queued": top })).await,
+                            Err(e) => send_http_json(&mut stream, 500, "Internal Server Error", &serde_json::json!({ "ok": false, "error": e })).await,
+                        }
                     }
                     Ok(_) => {
                         send_http_json(&mut stream, 404, "Not Found", &serde_json::json!({ "ok": false, "error": "No se encontraron resultados" })).await;
@@ -923,6 +1382,97 @@ async fn handle_http_connection(
             }
         }
 
+        #[cfg(target_os = "linux")]
+        ("POST", "/api/pcm/open") | ("GET", "/api/pcm/open") | ("GET", "/api/pcm") => {
+            match pcm.open() {
+                Ok(resp) => send_http_json(&mut stream, 200, "OK", &resp).await,
+                Err(e) => send_http_json(&mut stream, 500, "Internal Server Error", &serde_json::json!({ "ok": false, "error": e })).await,
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        ("POST", "/api/pcm/mute") | ("GET", "/api/pcm/mute") => {
+            let muted = parse_query_param(query_str, "muted")
+                .and_then(|s| parse_bool_str(&s))
+                .or_else(|| body_json.as_ref().and_then(|b| b.get("muted")).and_then(|v| v.as_bool()))
+                .unwrap_or(true);
+            let lease_ms = parse_query_param(query_str, "leaseMs")
+                .or_else(|| parse_query_param(query_str, "lease_ms"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| {
+                    body_json
+                        .as_ref()
+                        .and_then(|b| b.get("leaseMs").or_else(|| b.get("lease_ms")))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(5_000);
+            let resp = pcm.mute(muted, lease_ms);
+            send_http_json(&mut stream, 200, "OK", &resp).await;
+        }
+
+        #[cfg(target_os = "linux")]
+        ("POST", "/api/pcm/close") => {
+            let resp = pcm.close();
+            send_http_json(&mut stream, 200, "OK", &resp).await;
+        }
+
+        ("GET", "/api/cover") => {
+            let cover_url = parse_query_param(query_str, "url").or_else(|| {
+                // Avoid blocking read lock across await; clone below.
+                None
+            });
+            let cover_url = match cover_url {
+                Some(u) => Some(u),
+                None => state
+                    .read()
+                    .await
+                    .last_track
+                    .as_ref()
+                    .and_then(|t| t.get("cover"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            match cover_url {
+                Some(url) if url.starts_with("https://") => {
+                    const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
+                    match cover_http_client().get(&url).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            if resp.content_length().is_some_and(|len| len > MAX_COVER_BYTES as u64) {
+                                send_http_json(&mut stream, 502, "Bad Gateway", &serde_json::json!({ "ok": false, "error": "cover too large" })).await;
+                                return;
+                            }
+                            let ctype = resp
+                                .headers()
+                                .get(reqwest::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("image/jpeg")
+                                .to_string();
+                            match resp.bytes().await {
+                                Ok(bytes) if bytes.len() <= MAX_COVER_BYTES => {
+                                    send_http_bytes(&mut stream, 200, "OK", &ctype, &bytes).await;
+                                }
+                                Ok(_) => {
+                                    send_http_json(&mut stream, 502, "Bad Gateway", &serde_json::json!({ "ok": false, "error": "cover too large" })).await;
+                                }
+                                Err(e) => {
+                                    send_http_json(&mut stream, 502, "Bad Gateway", &serde_json::json!({ "ok": false, "error": e.to_string() })).await;
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            send_http_json(&mut stream, 502, "Bad Gateway", &serde_json::json!({ "ok": false, "status": resp.status().as_u16() })).await;
+                        }
+                        Err(e) => {
+                            send_http_json(&mut stream, 502, "Bad Gateway", &serde_json::json!({ "ok": false, "error": e.to_string() })).await;
+                        }
+                    }
+                }
+                _ => {
+                    send_http_json(&mut stream, 404, "Not Found", &serde_json::json!({ "ok": false, "error": "no cover url" })).await;
+                }
+            }
+        }
+
         _ => {
             send_http_json(
                 &mut stream,
@@ -937,9 +1487,22 @@ async fn handle_http_connection(
 
 // ---------- Helpers HTTP ----------
 
-async fn read_http_request(
-    stream: &mut tokio::net::TcpStream,
-) -> Option<(String, String, String, Option<Value>)> {
+fn cover_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+async fn read_http_request<S>(
+    stream: &mut S,
+) -> Option<(String, String, String, Option<Value>)>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::with_capacity(4096);
     let mut temp = [0u8; 2048];
@@ -947,7 +1510,10 @@ async fn read_http_request(
     let mut content_length = 0usize;
 
     loop {
-        let n = stream.read(&mut temp).await.ok()?;
+        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut temp)).await {
+            Ok(Ok(n)) => n,
+            _ => return None,
+        };
         if n == 0 {
             if buf.is_empty() {
                 return None;
@@ -978,7 +1544,7 @@ async fn read_http_request(
             }
         }
         if buf.len() > 65536 {
-            break;
+            return None;
         }
     }
 
@@ -1012,6 +1578,15 @@ fn split_path_query(full: &str) -> (&str, &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn parse_bool_str(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 fn parse_query_param(query_str: &str, key: &str) -> Option<String> {
     for pair in query_str.split('&') {
         let mut kv = pair.splitn(2, '=');
@@ -1025,28 +1600,31 @@ fn parse_query_param(query_str: &str, key: &str) -> Option<String> {
 }
 
 fn url_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let Ok(val) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(val as char);
+                out.push(val);
                 i += 3;
                 continue;
             }
         } else if bytes[i] == b'+' {
-            out.push(' ');
+            out.push(b' ');
             i += 1;
             continue;
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn send_http_json(stream: &mut tokio::net::TcpStream, status: u16, reason: &str, body: &Value) {
+async fn send_http_json<S>(stream: &mut S, status: u16, reason: &str, body: &Value)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::AsyncWriteExt;
     let json_bytes = serde_json::to_vec(body).unwrap_or_default();
     let resp = format!(
@@ -1064,7 +1642,28 @@ async fn send_http_json(stream: &mut tokio::net::TcpStream, status: u16, reason:
     let _ = stream.flush().await;
 }
 
-async fn send_http_cors_preflight(stream: &mut tokio::net::TcpStream) {
+async fn send_http_bytes<S>(stream: &mut S, status: u16, reason: &str, content_type: &str, body: &[u8])
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.flush().await;
+}
+
+async fn send_http_cors_preflight<S>(stream: &mut S)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::AsyncWriteExt;
     let resp = "HTTP/1.1 204 No Content\r\n\
          Access-Control-Allow-Origin: *\r\n\
@@ -1086,10 +1685,11 @@ async fn send_ui_cmd(
         return Err("Canal de UI cerrado".into());
     }
     waker.wake();
-    match reply_rx.await {
-        Ok(Ok(val)) => Ok(val),
-        Ok(Err(err)) => Err(err),
-        Err(_) => Err("UI no respondió".into()),
+    match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(Ok(val))) => Ok(val),
+        Ok(Ok(Err(err))) => Err(err),
+        Ok(Err(_)) => Err("UI no respondió".into()),
+        Err(_) => Err("Timeout de UI".into()),
     }
 }
 
@@ -1132,8 +1732,9 @@ async fn run_client(
     waker: fastframe_shell::Waker,
     backend_sender: mpsc::UnboundedSender<crate::backend::Command>,
     ui_cmd_tx: std_mpsc::Sender<UiCommand>,
-    mut event_rx: mpsc::UnboundedReceiver<BridgeEvent>,
+    mut event_rx: mpsc::Receiver<BridgeEvent>,
     connect_generation: Arc<AtomicU64>,
+    pcm: Option<RpcPcmHandle>,
 ) {
     let hub_url = std::env::var("SPOTIFAST_WS_URL")
         .or_else(|_| std::env::var("SPOTIFAST_HUB_URL"))
@@ -1178,6 +1779,7 @@ async fn run_client(
                                         &backend_sender,
                                         &ui_cmd_tx,
                                         &waker,
+                                        pcm.as_ref(),
                                     ).await;
                                 }
                                 Ok(Message::Close(_)) => {
@@ -1238,9 +1840,12 @@ async fn handle_rpc_message<S>(
     backend_sender: &mpsc::UnboundedSender<crate::backend::Command>,
     ui_cmd_tx: &std_mpsc::Sender<UiCommand>,
     waker: &fastframe_shell::Waker,
+    pcm: Option<&RpcPcmHandle>,
 ) where
     S: futures_util::Sink<Message> + Unpin,
 {
+    #[cfg(not(target_os = "linux"))]
+    let _ = pcm;
     let Ok(req): Result<Value, _> = serde_json::from_str(text) else {
         return;
     };
@@ -1455,6 +2060,41 @@ async fn handle_rpc_message<S>(
             match res {
                 Ok(val) => send_rpc_response(write, id_val, true, Some(val), None).await,
                 Err(err) => send_rpc_response(write, id_val, false, None, Some(err)).await,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        "pcmOpen" => {
+            if let Some(p) = pcm {
+                match p.open() {
+                    Ok(val) => send_rpc_response(write, id_val, true, Some(val), None).await,
+                    Err(err) => send_rpc_response(write, id_val, false, None, Some(err)).await,
+                }
+            } else {
+                send_rpc_response(write, id_val, false, None, Some("PCM unavailable".into())).await;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        "pcmMute" => {
+            if let Some(p) = pcm {
+                let muted = req.get("muted").and_then(|v| v.as_bool()).unwrap_or(true);
+                let lease_ms = req
+                    .get("leaseMs")
+                    .or_else(|| req.get("lease_ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5_000);
+                let val = p.mute(muted, lease_ms);
+                send_rpc_response(write, id_val, true, Some(val), None).await;
+            } else {
+                send_rpc_response(write, id_val, false, None, Some("PCM unavailable".into())).await;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        "pcmClose" => {
+            if let Some(p) = pcm {
+                let val = p.close();
+                send_rpc_response(write, id_val, true, Some(val), None).await;
+            } else {
+                send_rpc_response(write, id_val, false, None, Some("PCM unavailable".into())).await;
             }
         }
         unknown => {

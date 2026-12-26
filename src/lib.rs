@@ -48,6 +48,8 @@ pub mod player;
 pub mod playlist_cover;
 pub mod power;
 pub mod prerelease;
+#[cfg(target_os = "linux")]
+pub mod radio_pcm;
 pub mod resample;
 pub mod session_reads;
 pub mod settings;

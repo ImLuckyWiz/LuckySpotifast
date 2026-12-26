@@ -2545,6 +2545,21 @@ impl Worker {
                                 .await;
                                 let _ = reply.send(res);
                             }
+                            crate::lucky_bridge::CatalogRequest::ArtistGenres { id, reply } => {
+                                let res = async {
+                                    let client = api
+                                        .client_for(Operation::Catalog)
+                                        .await
+                                        .map_err(|e| format!("{e:?}"))?;
+                                    let artist = client
+                                        .artist(&id)
+                                        .await
+                                        .map_err(|e| format!("{e:?}"))?;
+                                    Ok(artist.genres)
+                                }
+                                .await;
+                                let _ = reply.send(res);
+                            }
                         }
                     });
                 }

@@ -1515,7 +1515,11 @@ mod pipewire {
                 self.tap.try_push(samples, 1.0);
             }
             // Matches Soloist's native PipeWire curve: 50% is 0.125 gain.
-            let wanted = (f64::from(percent.min(100)) / 100.0).powi(3);
+            let wanted = if crate::radio_pcm::is_muted() {
+                0.0
+            } else {
+                (f64::from(percent.min(100)) / 100.0).powi(3)
+            };
             for frame in samples.as_chunks_mut::<2>().0 {
                 self.gain += (wanted - self.gain).clamp(
                     -1.0 / (f64::from(self.output_rate) * 0.03),

@@ -695,6 +695,12 @@ impl Render for MixerRender {
         match &mut self.source {
             Some(source) => {
                 let target = f32::from_bits(self.volume.load(Ordering::Relaxed));
+                #[cfg(target_os = "linux")]
+                let target = if crate::radio_pcm::is_muted() {
+                    0.0
+                } else {
+                    target
+                };
                 for frame in out.chunks_mut(usize::from(self.format.1).max(1)) {
                     let gain = self.ramp.next_gain(target, self.format.0);
                     for sample in frame {

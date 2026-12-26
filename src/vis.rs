@@ -62,6 +62,9 @@ pub struct AudioTap {
     /// the window's.
     #[cfg(feature = "milkdrop")]
     pane_shm: Mutex<Option<std::sync::Arc<crate::milkdrop::shm::Ring>>>,
+    /// Shared-memory ring for external Linux audio consumers (e.g. game radio mods).
+    #[cfg(target_os = "linux")]
+    radio_shm: Mutex<Option<std::sync::Arc<crate::radio_pcm::Ring>>>,
 }
 
 impl std::fmt::Debug for AudioTap {
@@ -78,6 +81,8 @@ impl Default for AudioTap {
             shm: Mutex::new(None),
             #[cfg(feature = "milkdrop")]
             pane_shm: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            radio_shm: Mutex::new(None),
         }
     }
 }
@@ -99,6 +104,12 @@ impl AudioTap {
         *self.pane_shm.lock().unwrap_or_else(|p| p.into_inner()) = ring;
     }
 
+    /// Connects the tap to the Linux radio PCM ring. `None` detaches it.
+    #[cfg(target_os = "linux")]
+    pub fn set_radio_shm(&self, ring: Option<std::sync::Arc<crate::radio_pcm::Ring>>) {
+        *self.radio_shm.lock().unwrap_or_else(|p| p.into_inner()) = ring;
+    }
+
     /// Adds scaled stereo samples to the mono analyser buffer and, when
     /// attached, MilkDrop's stereo shared-memory rings.
     pub fn push(&self, interleaved: &[f64], gain: f32) {
@@ -116,6 +127,17 @@ impl AudioTap {
             ];
             for ring in rings.iter().flatten() {
                 record_stereo(ring, interleaved, gain);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ring) = self
+                .radio_shm
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                ring.push_f64(interleaved, gain);
             }
         }
     }
@@ -138,6 +160,11 @@ impl AudioTap {
                 record_stereo(ring, interleaved, gain);
             }
         }
+        if let Ok(ring) = self.radio_shm.try_lock()
+            && let Some(ring) = ring.as_ref()
+        {
+            ring.push_f64(interleaved, gain);
+        }
     }
 
     /// `clear` for a realtime thread, when it can have the lock.
@@ -145,6 +172,11 @@ impl AudioTap {
     pub fn try_clear(&self) {
         if let Ok(mut samples) = self.samples.try_lock() {
             samples.clear();
+        }
+        if let Ok(ring) = self.radio_shm.try_lock()
+            && let Some(ring) = ring.as_ref()
+        {
+            ring.bump_generation();
         }
     }
 
@@ -170,6 +202,15 @@ impl AudioTap {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = self
+            .radio_shm
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            ring.bump_generation();
+        }
     }
 }
 

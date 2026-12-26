@@ -1339,6 +1339,7 @@ impl App {
             Some(crate::lucky_bridge::start(
                 waker.clone(),
                 backend.lucky_bridge_sender(),
+                std::sync::Arc::clone(&tap),
             ))
         } else {
             None
@@ -6336,10 +6337,17 @@ impl App {
                             .map(|a| a.name.as_str())
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let artist_ids: Vec<&str> = now
+                            .artists
+                            .iter()
+                            .filter_map(|a| a.id.as_deref())
+                            .filter(|s| !s.is_empty())
+                            .collect();
                         serde_json::json!({
                             "uri": now.uri,
                             "name": now.title,
                             "artists": artists,
+                            "artistIds": artist_ids,
                             "cover": now.art_url,
                             "durationMs": now.duration_ms,
                             "positionMs": now.position_ms,
@@ -6407,10 +6415,17 @@ impl App {
                 .map(|a| a.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let artist_ids: Vec<&str> = now
+                .artists
+                .iter()
+                .filter_map(|a| a.id.as_deref())
+                .filter(|s| !s.is_empty())
+                .collect();
             let track_data = serde_json::json!({
                 "uri": now.uri,
                 "name": now.title,
                 "artists": artists,
+                "artistIds": artist_ids,
                 "cover": now.art_url,
                 "durationMs": now.duration_ms,
                 "paused": paused,
