@@ -691,6 +691,7 @@ mod tests {
                 restore_sign_in: false,
                 tray: false,
                 autostart: false,
+                lucky_bridge: false,
             },
         );
         app.auth = AuthStatus::SignedOut;

@@ -889,6 +889,7 @@ mod tests {
                 restore_sign_in: false,
                 tray: false,
                 autostart: false,
+                lucky_bridge: false,
             },
         );
         crate::demo::populate(&mut app);

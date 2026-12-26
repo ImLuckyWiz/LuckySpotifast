@@ -33,8 +33,39 @@ const OFF_RESERVED: usize = 0x1C;
 const OFF_WRITE_FRAME: usize = 0x20;
 const OFF_GENERATION: usize = 0x28;
 
+struct MuteLease {
+    until_ms: AtomicU64,
+}
+
+impl MuteLease {
+    const fn new() -> Self {
+        Self {
+            until_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn set(&self, muted: bool, lease_ms: u64) {
+        if muted {
+            let lease = lease_ms.clamp(500, 10_000);
+            self.until_ms
+                .store(now_mono_ms().saturating_add(lease), Ordering::Release);
+        } else {
+            self.until_ms.store(0, Ordering::Release);
+        }
+    }
+
+    fn clear(&self) {
+        self.until_ms.store(0, Ordering::Release);
+    }
+
+    fn is_muted(&self) -> bool {
+        let until = self.until_ms.load(Ordering::Acquire);
+        until != 0 && now_mono_ms() < until
+    }
+}
+
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
-static MUTE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static MUTE_LEASE: MuteLease = MuteLease::new();
 
 fn now_mono_ms() -> u64 {
     // +1 so 0 is strictly reserved for "unmuted".
@@ -44,23 +75,17 @@ fn now_mono_ms() -> u64 {
 /// Sets or refreshes the ephemeral local speaker mute lease (clamped to 500..=10_000 ms),
 /// or clears it immediately when `muted` is false.
 pub fn set_mute_lease(muted: bool, lease_ms: u64) {
-    if muted {
-        let lease = lease_ms.clamp(500, 10_000);
-        MUTE_UNTIL_MS.store(now_mono_ms().saturating_add(lease), Ordering::Release);
-    } else {
-        MUTE_UNTIL_MS.store(0, Ordering::Release);
-    }
+    MUTE_LEASE.set(muted, lease_ms);
 }
 
 /// Immediately clears any active speaker mute lease.
 pub fn clear_mute() {
-    MUTE_UNTIL_MS.store(0, Ordering::Release);
+    MUTE_LEASE.clear();
 }
 
 /// Returns true while a valid speaker mute lease is active.
 pub fn is_muted() -> bool {
-    let until = MUTE_UNTIL_MS.load(Ordering::Acquire);
-    until != 0 && now_mono_ms() < until
+    MUTE_LEASE.is_muted()
 }
 
 /// Default path for the shared-memory ring (`$XDG_RUNTIME_DIR/luckyspotifast-pcm.shm`
@@ -243,20 +268,20 @@ mod tests {
 
     #[test]
     fn mute_lease_sets_clears_and_expires() {
-        clear_mute();
-        assert!(!is_muted());
+        let lease = MuteLease::new();
+        assert!(!lease.is_muted());
 
-        set_mute_lease(true, 1000);
-        assert!(is_muted());
+        lease.set(true, 1000);
+        assert!(lease.is_muted());
 
-        set_mute_lease(false, 5000);
-        assert!(!is_muted());
+        lease.set(false, 5000);
+        assert!(!lease.is_muted());
 
         // Minimum clamp is 500 ms.
-        set_mute_lease(true, 1);
-        assert!(is_muted());
+        lease.set(true, 1);
+        assert!(lease.is_muted());
         std::thread::sleep(Duration::from_millis(550));
-        assert!(!is_muted());
-        clear_mute();
+        assert!(!lease.is_muted());
+        lease.clear();
     }
 }
