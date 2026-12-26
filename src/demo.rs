@@ -887,6 +887,8 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
         lines: crate::lyrics::parse_lrc(lines),
         synced: true,
         instrumental: false,
+        source: Some(crate::lyrics::LyricsSource::LrcLib),
+        kind: crate::lyrics::LyricsKind::Syllable,
     }
 }
 

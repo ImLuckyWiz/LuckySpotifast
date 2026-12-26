@@ -207,9 +207,11 @@ fn word_fill(at_ms: u32, until_ms: u32, position_ms: u32) -> f32 {
 /// comes back.
 const LAST_WORD_MS: u32 = 1_500;
 
-/// When the word at `index` has filled: when the next word starts, or, for
-/// the last word, when the next line does at `until_ms`, `LAST_WORD_MS` at
-/// most. A word fills at once when the desktop asks for less motion.
+/// When the word at `index` has filled: explicit `end_ms` when supplied by
+/// Spicy/AMLL/YRC (capped by the next line start if present), or when the next
+/// word starts, or for the last word, when the next line does at `until_ms`
+/// (`LAST_WORD_MS` at most). A word fills at once when the desktop asks for
+/// less motion.
 fn word_until(
     line: &crate::lyrics::Line,
     index: usize,
@@ -219,6 +221,9 @@ fn word_until(
     let at = line.words[index].at_ms;
     if reduced {
         return at;
+    }
+    if let Some(end) = line.words[index].end_ms.filter(|&end| end > at) {
+        return until_ms.map_or(end, |next_line| end.min(next_line.max(at)));
     }
     match line.words.get(index + 1) {
         Some(next) => next.at_ms,
@@ -260,6 +265,24 @@ fn next_fill(
         .min()
 }
 
+fn next_fill_with_background(
+    line: &crate::lyrics::Line,
+    until_ms: Option<u32>,
+    position_ms: u32,
+    reduced: bool,
+    include_bg: bool,
+) -> Option<std::time::Duration> {
+    let lead = next_fill(line, until_ms, position_ms, reduced);
+    if !include_bg || line.background.is_empty() {
+        return lead;
+    }
+    line.background
+        .iter()
+        .filter_map(|bg| next_fill(bg, until_ms, position_ms, reduced))
+        .chain(lead)
+        .min()
+}
+
 /// Asks for the frames a line filling word by word needs, and for no others:
 /// none while the song is paused or nobody can see the window, none for a
 /// line scrolled out of view (`sung_in_view`), and between words, after the
@@ -280,7 +303,15 @@ fn repaint_while_filling(
     let filling = active
         .filter(|_| sung_in_view)
         .and_then(|index| lyrics.lines.get(index))
-        .and_then(|line| next_fill(line, next_at, now.position_ms, crate::motion::reduced(ctx)));
+        .and_then(|line| {
+            next_fill_with_background(
+                line,
+                next_at,
+                now.position_ms,
+                crate::motion::reduced(ctx),
+                app.settings.lyrics_background_vocals,
+            )
+        });
     // The next line's first word fills from its start, so be there for it.
     let next_line = next
         .filter(|line| !line.words.is_empty())
@@ -320,6 +351,11 @@ fn sung_galley(
         return None;
     }
     let mut job = egui::text::LayoutJob::default();
+    job.halign = if line.opposite_aligned {
+        Align::Max
+    } else {
+        Align::Min
+    };
     job.wrap.max_width = wrap_width;
     job.wrap.break_anywhere = false;
     let reduced = crate::motion::reduced(painter.ctx());
@@ -356,6 +392,71 @@ fn sung_galley(
         );
     }
     Some(painter.layout_job(job))
+}
+
+fn lyrics_source_menu(app: &mut App, ui: &mut egui::Ui, palette: &theme::Palette) {
+    let Some(now) = app.now_playing() else {
+        return;
+    };
+    if now.is_episode {
+        return;
+    }
+    let label = match &app.lyrics {
+        Loadable::Loaded(Some(lyrics)) => lyrics.badge_label(),
+        Loadable::Loading | Loadable::NotLoaded if app.lyrics_waterfall_active => {
+            "Auto…".to_string()
+        }
+        _ => match app.pinned_lyrics_source {
+            Some(src) => src.label().to_string(),
+            None => "Auto".to_string(),
+        },
+    };
+    let response = theme::pill_button(ui, palette, &label, false);
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(170.0);
+        let auto_label = if app.pinned_lyrics_source.is_none() {
+            "✓ Auto (Best)"
+        } else {
+            "  Auto (Best)"
+        };
+        if ui.button(auto_label).clicked() {
+            app.actions.push(Action::SelectLyricsSource(None));
+            ui.close();
+        }
+        ui.separator();
+        let is_local = app.local_file(&now.uri).is_some();
+        let sources: &[crate::lyrics::LyricsSource] = if is_local {
+            &[
+                crate::lyrics::LyricsSource::Local,
+                crate::lyrics::LyricsSource::SpicyLyrics,
+                crate::lyrics::LyricsSource::Amll,
+                crate::lyrics::LyricsSource::NetEase,
+                crate::lyrics::LyricsSource::Spotify,
+                crate::lyrics::LyricsSource::LrcLib,
+            ]
+        } else {
+            &crate::lyrics::LyricsSource::ALL_REMOTE
+        };
+        for &source in sources {
+            let selected = app.pinned_lyrics_source == Some(source);
+            let check = if selected { "✓ " } else { "  " };
+            let detail = app
+                .available_lyrics
+                .get(&source)
+                .map(|l| format!(" · {}", l.kind.label()))
+                .unwrap_or_default();
+            let text = format!("{check}{}{detail}", source.full_label());
+            if ui.button(text).clicked() {
+                app.actions.push(Action::SelectLyricsSource(Some(source)));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("  Refresh lyrics").clicked() {
+            app.actions.push(Action::RefreshLyrics);
+            ui.close();
+        }
+    });
 }
 
 pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
@@ -432,6 +533,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                     app.lyrics_following = true;
                     app.lyrics_line_shown = None;
                 }
+                lyrics_source_menu(app, ui, &palette);
             });
         });
         ui.add_space(8.0);
@@ -581,6 +683,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                 } else {
                     Sense::hover()
                 };
+                let align = if line.opposite_aligned {
+                    Align::Max
+                } else {
+                    Align::Min
+                };
+                let avail_w = ui.available_width();
                 let next_at = lyrics.lines.get(index + 1).and_then(|line| line.at_ms);
                 let sung = sung_galley(
                     ui.painter(),
@@ -588,31 +696,85 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                     next_at,
                     now.position_ms,
                     font.clone(),
-                    ui.available_width(),
+                    avail_w,
                     Filling {
                         quiet,
                         bright: color,
                     },
                 );
-                let response = if let Some(galley) = sung {
-                    ui.add(egui::Label::new(galley).sense(sense))
-                } else if crate::bidi::is_rtl(text) {
-                    let galley = crate::bidi::layout(
-                        ui.painter(),
-                        text,
-                        font,
-                        color,
-                        ui.available_width(),
-                        usize::MAX,
-                        None,
-                    );
-                    ui.add(egui::Label::new(galley).sense(sense))
-                } else {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(text).font(font).color(color))
-                            .sense(sense),
-                    )
-                };
+                let response = ui
+                    .with_layout(Layout::top_down(align), |ui| {
+                        let resp = if let Some(galley) = sung {
+                            ui.add(egui::Label::new(galley).sense(sense))
+                        } else if crate::bidi::is_rtl(text) {
+                            let galley = crate::bidi::layout(
+                                ui.painter(),
+                                text,
+                                font.clone(),
+                                color,
+                                avail_w,
+                                usize::MAX,
+                                None,
+                            );
+                            ui.add(egui::Label::new(galley).sense(sense))
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text).font(font.clone()).color(color),
+                                )
+                                .sense(sense),
+                            )
+                        };
+                        if app.settings.lyrics_romanization
+                            && let Some(roman) = line.transliterated.as_deref()
+                            && !roman.trim().is_empty()
+                        {
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(roman)
+                                    .font(theme::regular(12.0))
+                                    .color(color.gamma_multiply(0.72)),
+                            ));
+                        }
+                        if app.settings.lyrics_background_vocals && !line.background.is_empty() {
+                            let bg_font = theme::regular(13.0);
+                            let bg_quiet = quiet.gamma_multiply(0.85);
+                            let bg_bright = color.gamma_multiply(0.82);
+                            for bg in &line.background {
+                                if let Some(bg_galley) = sung_galley(
+                                    ui.painter(),
+                                    bg,
+                                    next_at,
+                                    now.position_ms,
+                                    bg_font.clone(),
+                                    avail_w,
+                                    Filling {
+                                        quiet: bg_quiet,
+                                        bright: bg_bright,
+                                    },
+                                ) {
+                                    ui.add(egui::Label::new(bg_galley).sense(Sense::hover()));
+                                } else {
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(&bg.text)
+                                            .font(bg_font.clone())
+                                            .color(bg_bright),
+                                    ));
+                                }
+                                if app.settings.lyrics_romanization
+                                    && let Some(bg_roman) = bg.transliterated.as_deref()
+                                    && !bg_roman.trim().is_empty()
+                                {
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(bg_roman)
+                                            .font(theme::regular(11.0))
+                                            .color(bg_bright.gamma_multiply(0.72)),
+                                    ));
+                                }
+                            }
+                        }
+                        resp
+                    })
+                    .inner;
                 crate::autoscroll::row(ui, &response);
                 let rect = response.rect;
                 if is_active {
@@ -1250,6 +1412,7 @@ fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.actions.push(Action::FollowLyrics);
             }
+            lyrics_source_menu(app, ui, &palette);
         });
     });
 }
@@ -1455,10 +1618,70 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 let edge = ((center - viewport.top()).min(viewport.bottom() - center)
                     / (size * 2.0))
                     .clamp(0.0, 1.0);
+                let align = if line.opposite_aligned {
+                    Align::Max
+                } else {
+                    Align::Min
+                };
+                let edge_opacity = edge * edge * (3.0 - 2.0 * edge);
                 let response = ui
                     .scope(|ui| {
-                        ui.multiply_opacity(edge * edge * (3.0 - 2.0 * edge));
-                        ui.add(egui::Label::new(galley).sense(sense))
+                        ui.multiply_opacity(edge_opacity);
+                        ui.with_layout(Layout::top_down(align), |ui| {
+                            let resp = ui.add(egui::Label::new(galley).sense(sense));
+                            if app.settings.lyrics_romanization
+                                && let Some(roman) = line.transliterated.as_deref()
+                                && !roman.trim().is_empty()
+                            {
+                                let roman_size = (size * 0.56).clamp(15.0, 22.0);
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new(roman)
+                                        .font(theme::regular(roman_size))
+                                        .color(color.gamma_multiply(0.72)),
+                                ));
+                            }
+                            if app.settings.lyrics_background_vocals && !line.background.is_empty()
+                            {
+                                let bg_size = (size * 0.65).clamp(17.0, 26.0);
+                                let bg_font = theme::semibold(bg_size);
+                                let bg_quiet = quiet.gamma_multiply(0.85);
+                                let bg_bright = color.gamma_multiply(0.82);
+                                for bg in &line.background {
+                                    if let Some(bg_galley) = sung_galley(
+                                        ui.painter(),
+                                        bg,
+                                        next_at,
+                                        now.position_ms,
+                                        bg_font.clone(),
+                                        wrap,
+                                        Filling {
+                                            quiet: bg_quiet,
+                                            bright: bg_bright,
+                                        },
+                                    ) {
+                                        ui.add(egui::Label::new(bg_galley).sense(Sense::hover()));
+                                    } else {
+                                        ui.add(egui::Label::new(
+                                            egui::RichText::new(&bg.text)
+                                                .font(bg_font.clone())
+                                                .color(bg_bright),
+                                        ));
+                                    }
+                                    if app.settings.lyrics_romanization
+                                        && let Some(bg_roman) = bg.transliterated.as_deref()
+                                        && !bg_roman.trim().is_empty()
+                                    {
+                                        ui.add(egui::Label::new(
+                                            egui::RichText::new(bg_roman)
+                                                .font(theme::regular((bg_size * 0.78).max(13.0)))
+                                                .color(bg_bright.gamma_multiply(0.72)),
+                                        ));
+                                    }
+                                }
+                            }
+                            resp
+                        })
+                        .inner
                     })
                     .inner;
                 let rect = response.rect;
@@ -1745,6 +1968,53 @@ mod tests {
         assert_eq!(at(12_500), None);
         let until = super::word_until(&lines[0], 0, Some(20_000), true);
         assert_eq!(super::word_fill(10_000, until, 10_001), 1.0);
+    }
+
+    #[test]
+    fn explicit_word_end_ms_and_background_vocals_drive_fill_timing() {
+        let ms = std::time::Duration::from_millis;
+        let line = crate::lyrics::Line {
+            at_ms: Some(10_000),
+            text: "Hello world".into(),
+            words: vec![
+                crate::lyrics::Word {
+                    at_ms: 10_000,
+                    start: 0,
+                    end_ms: Some(10_400),
+                    is_part_of_word: false,
+                },
+                crate::lyrics::Word {
+                    at_ms: 12_000,
+                    start: 6,
+                    end_ms: Some(12_800),
+                    is_part_of_word: false,
+                },
+            ],
+            background: vec![crate::lyrics::Line {
+                at_ms: Some(10_500),
+                text: "yeah".into(),
+                words: vec![crate::lyrics::Word {
+                    at_ms: 10_500,
+                    start: 0,
+                    end_ms: Some(11_500),
+                    is_part_of_word: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(super::word_until(&line, 0, Some(20_000), false), 10_400);
+        assert_eq!(super::word_until(&line, 1, Some(12_500), false), 12_500);
+        // Without background vocals, 10_800 is in the gap before 12_000.
+        assert_eq!(
+            super::next_fill_with_background(&line, Some(20_000), 10_800, false, false),
+            Some(ms(1_201))
+        );
+        // With background vocals enabled, 10_800 is actively filling "yeah".
+        assert_eq!(
+            super::next_fill_with_background(&line, Some(20_000), 10_800, false, true),
+            Some(super::FILL_FRAME)
+        );
     }
 
     #[test]

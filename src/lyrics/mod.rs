@@ -1,12 +1,15 @@
-//! Lyrics for the playing track, from Spotify, a local file or LRCLIB.
+//! Lyrics for the playing track, from a local file, Spicy Lyrics, AMLL TTML,
+//! NetEase Cloud Music, Spotify, or LRCLIB.
 //!
-//! [LRCLIB](https://lrclib.net) provides plain and LRC-synced lyrics without an
-//! account or key. Spotifast tries Spotify's transcription first when the
-//! playback session is signed in, then LRCLIB.
-//!
-//! Matching starts with an exact lookup, then ranks search results. Track
-//! length is the strongest signal for distinguishing versions with the same
-//! title.
+//! Matching starts with exact Spotify track ID lookups (Spicy Lyrics, AMLL)
+//! when available, then falls back through NetEase, Spotify `color-lyrics`,
+//! and LRCLIB (supporting Enhanced LRC word timestamps).
+
+pub mod romanize;
+pub mod spicy;
+pub mod ttml;
+pub mod waterfall;
+pub mod yrc;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,6 +18,12 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+
+pub use romanize::populate_romanization;
+pub use spicy::from_spicy_json;
+pub use ttml::parse_ttml;
+pub use waterfall::{WaterfallEndpoints, fetch_for_source, run_waterfall};
+pub use yrc::parse_yrc;
 
 const API: &str = "https://lrclib.net/api";
 /// Lyrics do not change; a cached answer is good for this long.
@@ -36,12 +45,155 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// Track metadata used for lyrics lookup.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
     pub artist: String,
     pub title: String,
     pub album: String,
     pub duration_ms: u32,
+    /// Spotify track ID extracted from `spotify:track:<id>`, when known.
+    pub spotify_track_id: Option<String>,
+}
+
+/// Which provider supplied a `Lyrics` document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsSource {
+    Local,
+    SpicyLyrics,
+    Amll,
+    Spotify,
+    NetEase,
+    LrcLib,
+}
+
+impl LyricsSource {
+    pub const ALL_REMOTE: [Self; 5] = [
+        Self::SpicyLyrics,
+        Self::Amll,
+        Self::NetEase,
+        Self::Spotify,
+        Self::LrcLib,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::SpicyLyrics => "Spicy",
+            Self::Amll => "AMLL",
+            Self::Spotify => "Spotify",
+            Self::NetEase => "NetEase",
+            Self::LrcLib => "LRCLIB",
+        }
+    }
+
+    pub fn full_label(self) -> &'static str {
+        match self {
+            Self::Local => "Local file",
+            Self::SpicyLyrics => "Spicy Lyrics",
+            Self::Amll => "AMLL TTML",
+            Self::Spotify => "Spotify",
+            Self::NetEase => "NetEase",
+            Self::LrcLib => "LRCLIB",
+        }
+    }
+
+    pub fn cache_slug(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::SpicyLyrics => "spicy",
+            Self::Amll => "amll",
+            Self::Spotify => "spotify",
+            Self::NetEase => "netease",
+            Self::LrcLib => "lrclib",
+        }
+    }
+}
+
+/// Granularity of a lyrics document's timing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsKind {
+    Syllable,
+    #[default]
+    Line,
+    Plain,
+}
+
+impl LyricsKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Syllable => "Syllable",
+            Self::Line => "Line",
+            Self::Plain => "Plain",
+        }
+    }
+}
+
+/// Where an active Spicy Lyrics API key came from (never exposes the key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpicyKeyOrigin {
+    Settings,
+    EnvVar,
+    LuckyMatchConfig,
+}
+
+/// Resolves the Spicy Lyrics API key with precedence:
+/// 1. Non-empty Spotifast setting
+/// 2. `SPICY_LYRICS_API_KEY` environment variable
+/// 3. Local LuckyMatch `config.json` (`spicyLyricsApiKey`) fallback
+///
+/// Never logs or prints the secret value.
+pub fn resolve_spicy_api_key(setting: &str) -> Option<(String, SpicyKeyOrigin)> {
+    resolve_spicy_api_key_with(
+        setting,
+        std::env::var("SPICY_LYRICS_API_KEY").ok().as_deref(),
+        &luckymatch_config_candidates(),
+    )
+}
+
+pub(crate) fn resolve_spicy_api_key_with(
+    setting: &str,
+    env_var: Option<&str>,
+    config_candidates: &[PathBuf],
+) -> Option<(String, SpicyKeyOrigin)> {
+    let trimmed = setting.trim();
+    if !trimmed.is_empty() {
+        return Some((trimmed.to_string(), SpicyKeyOrigin::Settings));
+    }
+    if let Some(val) = env_var.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((val.to_string(), SpicyKeyOrigin::EnvVar));
+    }
+    for path in config_candidates {
+        if let Some(key) = read_spicy_key_from_luckymatch_config(path) {
+            return Some((key, SpicyKeyOrigin::LuckyMatchConfig));
+        }
+    }
+    None
+}
+
+fn luckymatch_config_candidates() -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::from("/mnt/STORAGE/Lucky/Coding/LuckyMatch/config.json")];
+    if let Some(base) = directories::BaseDirs::new() {
+        paths.push(base.config_dir().join("LuckyMatch").join("config.json"));
+    }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        paths.push(PathBuf::from(appdata).join("LuckyMatch").join("config.json"));
+    }
+    paths
+}
+
+fn read_spicy_key_from_luckymatch_config(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get("spicyLyricsApiKey")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,14 +205,30 @@ pub struct Line {
     /// the word takes in `text`. Empty when the lyrics time whole lines only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<Word>,
+    /// True for duet / opposite-aligned lines (`OppositeAligned` or `ttm:agent="v2"`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opposite_aligned: bool,
+    /// Background vocal sub-lines attached to this line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<Line>,
+    /// Transliteration or romanization of `text`, if supplied or computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transliterated: Option<String>,
 }
 
-/// A word of a line that the lyrics time on its own.
+/// A word or syllable of a line that the lyrics time on its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Word {
     pub at_ms: u32,
     /// Where the word starts in its line's `text`, in bytes.
     pub start: usize,
+    /// Explicit end time in milliseconds when supplied by Spicy/AMLL/YRC.
+    /// `None` for Enhanced LRC (falls back to next word's `at_ms` / 1.5s cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u32>,
+    /// True when this syllable continues into the next without a space.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_part_of_word: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +238,82 @@ pub struct Lyrics {
     pub synced: bool,
     /// The database knows there are no words.
     pub instrumental: bool,
+    /// Provider that supplied these lyrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<LyricsSource>,
+    /// Timing granularity of these lyrics.
+    #[serde(default)]
+    pub kind: LyricsKind,
+}
+
+/// Intermediate syllable representation shared by `spicy`, `ttml`, and `yrc`.
+#[derive(Clone, Debug)]
+pub(crate) struct RawSyllable {
+    pub text: String,
+    pub transliterated: Option<String>,
+    pub at_ms: u32,
+    pub end_ms: u32,
+    pub is_part_of_word: bool,
+}
+
+pub(crate) fn secs_to_ms(secs: f64) -> Option<u32> {
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some((secs * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32)
+}
+
+pub(crate) fn build_line_from_syllables(
+    syllables: Vec<RawSyllable>,
+    opposite_aligned: bool,
+    item_transliterated: Option<String>,
+    background: Vec<Line>,
+) -> Option<Line> {
+    if syllables.is_empty() {
+        return None;
+    }
+    let at_ms = syllables[0].at_ms;
+    let count = syllables.len();
+    let mut text = String::new();
+    let mut words = Vec::with_capacity(count);
+    let has_syl_tr = syllables.iter().any(|s| s.transliterated.is_some());
+    let mut tr_buf = String::new();
+
+    for (i, syl) in syllables.into_iter().enumerate() {
+        let start = text.len();
+        text.push_str(&syl.text);
+        let is_last = i + 1 == count;
+        if !is_last && !syl.is_part_of_word {
+            text.push(' ');
+        }
+        if has_syl_tr {
+            let piece = syl.transliterated.as_deref().unwrap_or(&syl.text);
+            tr_buf.push_str(piece);
+            if !is_last && !syl.is_part_of_word && !piece.ends_with(char::is_whitespace) {
+                tr_buf.push(' ');
+            }
+        }
+        words.push(Word {
+            at_ms: syl.at_ms,
+            start,
+            end_ms: Some(syl.end_ms.max(syl.at_ms)),
+            is_part_of_word: if is_last { false } else { syl.is_part_of_word },
+        });
+    }
+
+    let transliterated = item_transliterated.or_else(|| {
+        let trimmed = tr_buf.trim();
+        (has_syl_tr && !trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+
+    Some(Line {
+        at_ms: Some(at_ms),
+        text,
+        words,
+        opposite_aligned,
+        background,
+        transliterated,
+    })
 }
 
 impl Line {
@@ -93,6 +337,48 @@ impl Lyrics {
             .lines
             .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
         started.checked_sub(1)
+    }
+
+    /// Ranks lyrics quality so syllable-accurate providers upgrade lower tiers.
+    pub fn quality_score(&self) -> u8 {
+        let kind = match self.kind {
+            LyricsKind::Syllable => LyricsKind::Syllable,
+            LyricsKind::Line if self.lines.iter().any(|l| !l.words.is_empty()) => {
+                LyricsKind::Syllable
+            }
+            LyricsKind::Line if self.synced => LyricsKind::Line,
+            LyricsKind::Line => LyricsKind::Plain,
+            LyricsKind::Plain => LyricsKind::Plain,
+        };
+        match (kind, self.source) {
+            (_, Some(LyricsSource::Local)) => 100,
+            (LyricsKind::Syllable, Some(LyricsSource::SpicyLyrics)) => 90,
+            (LyricsKind::Syllable, Some(LyricsSource::Amll)) => 85,
+            (LyricsKind::Syllable, Some(LyricsSource::Spotify)) => 80,
+            (LyricsKind::Syllable, Some(LyricsSource::NetEase)) => 75,
+            (LyricsKind::Syllable, Some(LyricsSource::LrcLib)) => 70,
+            (LyricsKind::Line, Some(LyricsSource::Spotify)) => 65,
+            (LyricsKind::Line, Some(LyricsSource::SpicyLyrics)) => 60,
+            (LyricsKind::Line, Some(LyricsSource::Amll)) => 55,
+            (LyricsKind::Line, Some(LyricsSource::NetEase)) => 50,
+            (LyricsKind::Line, Some(LyricsSource::LrcLib)) => 45,
+            (LyricsKind::Plain, _) => 10,
+            (LyricsKind::Syllable, None) => 70,
+            (LyricsKind::Line, None) => 45,
+        }
+    }
+
+    /// Short display label combining source and granularity, e.g. `Spicy · Syllable`.
+    pub fn badge_label(&self) -> String {
+        let kind_label = match self.kind {
+            LyricsKind::Syllable if self.source == Some(LyricsSource::LrcLib) => "Word",
+            other => other.label(),
+        };
+        match self.source {
+            Some(LyricsSource::Local) => LyricsSource::Local.label().to_string(),
+            Some(source) => format!("{} · {}", source.label(), kind_label),
+            None => kind_label.to_string(),
+        }
     }
 }
 
@@ -121,7 +407,7 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
             Some(Line {
                 at_ms,
                 text: text.to_string(),
-                words: Vec::new(),
+                ..Line::default()
             })
         })
         .collect();
@@ -133,6 +419,12 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
         lines,
         synced,
         instrumental: false,
+        source: Some(LyricsSource::Spotify),
+        kind: if synced {
+            LyricsKind::Line
+        } else {
+            LyricsKind::Plain
+        },
     })
 }
 
@@ -165,7 +457,7 @@ pub fn previously_found(path: &Path) -> Option<Lyrics> {
     read_cache_contents(path).flatten()
 }
 
-/// Fetches lyrics for `query`, using the disk cache when available.
+/// Fetches lyrics from LRCLIB for `query`, using the disk cache when available.
 pub async fn fetch(
     http: &reqwest::Client,
     cache_dir: &Path,
@@ -174,7 +466,7 @@ pub async fn fetch(
     fetch_from(http, API, cache_dir, query).await
 }
 
-async fn fetch_from(
+pub(crate) async fn fetch_from(
     http: &reqwest::Client,
     api: &str,
     cache_dir: &Path,
@@ -196,7 +488,11 @@ async fn fetch_from(
     Ok(found)
 }
 
-async fn lookup(http: &reqwest::Client, api: &str, query: &Query) -> Result<Option<Lyrics>> {
+pub(crate) async fn lookup(
+    http: &reqwest::Client,
+    api: &str,
+    query: &Query,
+) -> Result<Option<Lyrics>> {
     let title = clean_title(&query.title);
     let artist = clean_artist(&query.artist);
     if title.is_empty() || artist.is_empty() {
@@ -222,8 +518,6 @@ async fn lookup(http: &reqwest::Client, api: &str, query: &Query) -> Result<Opti
         }
         Ok(None) => None,
         Err(error) => {
-            // LRCLIB's exact lookup and search can fail independently. A
-            // transient exact failure is not proof that search has no lyrics.
             let Some(wait) = search_after(&error) else {
                 return Err(error);
             };
@@ -290,10 +584,6 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
         })
 }
 
-/// One LRCLIB request. A 404 is "nobody has transcribed this" and a 400 is
-/// "that is not a question I can answer"; neither is a fault worth showing.
-/// Retry short overloads, but stop when the requested wait exceeds our
-/// budget. Never shorten Retry-After, including an unparsed HTTP date.
 async fn get_from<T: DeserializeOwned>(
     http: &reqwest::Client,
     api: &str,
@@ -372,16 +662,25 @@ impl Record {
         if self.instrumental {
             return Some(Lyrics {
                 instrumental: true,
+                source: Some(LyricsSource::LrcLib),
+                kind: LyricsKind::Plain,
                 ..Lyrics::default()
             });
         }
         if let Some(synced) = self.synced() {
             let lines = parse_lrc(synced);
             if !lines.is_empty() {
+                let kind = if lines.iter().any(|l| !l.words.is_empty()) {
+                    LyricsKind::Syllable
+                } else {
+                    LyricsKind::Line
+                };
                 return Some(Lyrics {
                     lines,
                     synced: true,
                     instrumental: false,
+                    source: Some(LyricsSource::LrcLib),
+                    kind,
                 });
             }
         }
@@ -392,16 +691,17 @@ impl Record {
                 .map(|line| Line {
                     at_ms: None,
                     text: line.trim_end().to_string(),
-                    words: Vec::new(),
+                    ..Line::default()
                 })
                 .collect(),
             synced: false,
             instrumental: false,
+            source: Some(LyricsSource::LrcLib),
+            kind: LyricsKind::Plain,
         })
     }
 }
 
-/// How well a search result fits what is playing; `None` rules it out.
 fn score(record: &Record, query: &Query) -> Option<i64> {
     if !loose_match(&record.track_name, &clean_title(&query.title)) {
         return None;
@@ -419,7 +719,6 @@ fn score(record: &Record, query: &Query) -> Option<i64> {
         }
         score += ((MAX_DRIFT_SECS - drift) * 10.0) as i64;
     }
-    // Timing is the point, so a synced upload wins a tie.
     if record.synced().is_some() {
         score += 200;
     } else if record.plain().is_some() {
@@ -443,7 +742,6 @@ fn pick(records: Vec<Record>, query: &Query) -> Option<Record> {
 
 // ---- names ----------------------------------------------------------------
 
-/// Words a title carries in brackets that a lyrics database does not.
 const BRACKET_NOISE: &[&str] = &[
     "remaster",
     "remastered",
@@ -465,7 +763,6 @@ const BRACKET_NOISE: &[&str] = &[
     "with",
 ];
 
-/// What a " - " suffix says when it is not part of the title.
 const SUFFIX_NOISE: &[&str] = &[
     "remaster",
     "remastered",
@@ -479,15 +776,10 @@ const SUFFIX_NOISE: &[&str] = &[
     "re-recorded",
 ];
 
-/// Invisible characters that carry no meaning: a zero-width space, the word
-/// joiner and the invisible operators, and a byte order mark. Not the
-/// zero-width joiner or non-joiner, which hold emoji sequences and Indic
-/// and Persian words together.
 fn is_disposable(c: char) -> bool {
     matches!(c, '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
 }
 
-/// Whether `text` contains `phrase` as whole words, case-insensitively.
 fn has_phrase(text: &str, phrase: &str) -> bool {
     let words: Vec<String> = text
         .to_lowercase()
@@ -527,8 +819,6 @@ pub fn clean_title(title: &str) -> String {
     }
     cleaned.push_str(rest);
     let mut cleaned = cleaned.trim().to_string();
-    // " - Remastered 2009" and friends, from the first dash whose tail is
-    // noise; a dash inside a real title stays.
     let mut cut = None;
     for (index, _) in cleaned.match_indices(" - ") {
         let tail = &cleaned[index + 3..];
@@ -554,16 +844,7 @@ pub fn clean_title(title: &str) -> String {
     }
 }
 
-/// Everything from a standalone "feat", "ft", or "featuring" on.
 fn strip_featuring(text: &str) -> String {
-    // The marker is looked for in a lower-cased copy and the cut is made in
-    // `text`, and lower casing does not preserve length: Turkish 'İ' becomes
-    // two characters and one byte longer, capital sharp s one byte shorter.
-    // An offset measured in the copy therefore means somewhere else in the
-    // title -- letters kept that should have gone, or, when it lands inside a
-    // character, a panic. `starts` carries every offset in the copy back to
-    // the same place in `text`, so no offset is ever used in the string it
-    // was not measured in.
     let mut lower = String::with_capacity(text.len());
     let mut starts: Vec<usize> = Vec::with_capacity(text.len() + 1);
     for (at, character) in text.char_indices() {
@@ -604,8 +885,6 @@ fn strip_featuring(text: &str) -> String {
     }
 }
 
-/// Players report collaborations in ways a database does not file them, and
-/// LRCLIB itself sometimes stores "TOOL;Tool" for one artist.
 pub fn clean_artist(artist: &str) -> String {
     let original: String = artist.chars().filter(|c| !is_disposable(*c)).collect();
     let cleaned = strip_featuring(&original);
@@ -617,7 +896,6 @@ pub fn clean_artist(artist: &str) -> String {
     }
 }
 
-/// Lowercase, accents folded, punctuation gone, one space between words.
 fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut space = false;
@@ -647,7 +925,6 @@ fn push_normalized(out: &mut String, space: &mut bool, c: char) {
     }
 }
 
-/// The plain letter behind the Latin accents titles most often carry.
 fn fold(c: char) -> char {
     match c {
         'À'..='Å' | 'à'..='å' => 'a',
@@ -680,10 +957,17 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
     }
     let timed = parse_lrc(text);
     if !timed.is_empty() {
+        let kind = if timed.iter().any(|l| !l.words.is_empty()) {
+            LyricsKind::Syllable
+        } else {
+            LyricsKind::Line
+        };
         return Some(Lyrics {
             lines: timed,
             synced: true,
             instrumental: false,
+            source: Some(LyricsSource::Local),
+            kind,
         });
     }
     Some(Lyrics {
@@ -693,22 +977,18 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
             .map(|line| Line {
                 at_ms: None,
                 text: line.trim_end().to_string(),
-                words: Vec::new(),
+                ..Line::default()
             })
             .collect(),
         synced: false,
         instrumental: false,
+        source: Some(LyricsSource::Local),
+        kind: LyricsKind::Plain,
     })
 }
 
 // ---- LRC ------------------------------------------------------------------
 
-/// Parses `[mm:ss.xx]` lines. A line may open with several stamps when the
-/// same words repeat, each copy starting where its stamp says; tags such as
-/// `[ar:...]` carry no digits and are skipped. A line may also time each
-/// word, as in `<00:12.50>We're <00:12.90>no`; those stamps are not words,
-/// so they are dropped, and a line without a stamp of its own starts at its
-/// first word. The result is sorted by time.
 pub fn parse_lrc(text: &str) -> Vec<Line> {
     let mut lines = Vec::new();
     for raw in text.lines() {
@@ -725,28 +1005,22 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
                 None => continue,
             }
         }
-        // Words the line holds before its first stamp are sung with the line.
         if words.first().is_some_and(|word| word.start > 0) {
             words.insert(
                 0,
                 Word {
                     at_ms: times[0],
                     start: 0,
+                    end_ms: None,
+                    is_part_of_word: false,
                 },
             );
         }
-        // A timed line with no words is the band playing on, which the views
-        // draw as a note; word times on it would replace that note with
-        // nothing, and a line of only spaces is no words at all.
         if body.trim().is_empty() {
             body.clear();
             words.clear();
         }
         for at_ms in &times {
-            // A repeated line sings its words again from its own start, so
-            // each copy carries the words as far from the first copy as it
-            // starts from it. The stamps need not climb: `[01:10][00:10]`
-            // repeats a line earlier, and its words move earlier with it.
             let shift = i64::from(*at_ms) - i64::from(times[0]);
             lines.push(Line {
                 at_ms: Some(*at_ms),
@@ -756,8 +1030,11 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
                     .map(|word| Word {
                         at_ms: (i64::from(word.at_ms) + shift).clamp(0, i64::from(u32::MAX)) as u32,
                         start: word.start,
+                        end_ms: word.end_ms,
+                        is_part_of_word: word.is_part_of_word,
                     })
                     .collect(),
+                ..Line::default()
             });
         }
     }
@@ -765,10 +1042,6 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
     lines
 }
 
-/// The words of `text` with its word stamps removed, and when each of them
-/// starts. Enhanced LRC puts a stamp before each word:
-/// `<00:12.50>We're <00:12.90>no`. A `<` that does not open a stamp, as in
-/// `<3`, is a word.
 fn words_without_stamps(text: &str) -> (String, Vec<Word>) {
     let mut words = String::with_capacity(text.len());
     let mut timed = Vec::new();
@@ -776,9 +1049,6 @@ fn words_without_stamps(text: &str) -> (String, Vec<Word>) {
     while let Some(open) = rest.find('<') {
         words.push_str(&rest[..open]);
         let after = &rest[open + 1..];
-        // A stamp ends at the next `>`, and only when no `<` comes first.
-        // Stopping at either delimiter keeps a `<` that never closes from
-        // costing a scan of the whole rest of the line, once per `<`.
         let candidate = after
             .find(['<', '>'])
             .filter(|at| after[*at..].starts_with('>'))
@@ -789,25 +1059,24 @@ fn words_without_stamps(text: &str) -> (String, Vec<Word>) {
             continue;
         };
         rest = &rest[open + len..];
-        // A stamp between two words leaves the room of each behind.
         if words.ends_with(' ') && rest.starts_with(' ') {
             rest = &rest[1..];
         }
         timed.push(Word {
             at_ms,
             start: words.len(),
+            end_ms: None,
+            is_part_of_word: false,
         });
     }
     words.push_str(rest);
     (words, timed)
 }
 
-/// A timestamp at the head of `text`: its milliseconds and its length.
 pub(crate) fn leading_stamp(text: &str) -> Option<(u32, usize)> {
     stamp(text, '[', ']')
 }
 
-/// The stamp `text` opens with between `open` and `close`, if it is one.
 fn stamp(text: &str, open: char, close: char) -> Option<(u32, usize)> {
     let inner = text.strip_prefix(open)?;
     let end = inner.find(close)?;
@@ -827,8 +1096,6 @@ fn stamp(text: &str, open: char, close: char) -> Option<(u32, usize)> {
         Some(_) => return None,
         None => 0,
     };
-    // A stamp that does not fit in milliseconds is not a stamp: the words
-    // around it are kept as text rather than panicking on the overflow.
     let at_ms = minutes
         .checked_mul(60_000)?
         .checked_add(seconds.checked_mul(1_000)?)?
@@ -841,7 +1108,7 @@ fn stamp(text: &str, open: char, close: char) -> Option<(u32, usize)> {
 
 /// The shape of a cached answer. One written by another shape is read again,
 /// so a cache never serves lyrics the parser no longer makes.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -859,6 +1126,21 @@ fn cache_key(query: &Query) -> String {
         .as_bytes(),
     );
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Per-source cache path, keyed by Spotify track ID when present so alternate
+/// metadata formatting still hits the same cache entry.
+pub fn source_cache_path(cache_dir: &Path, query: &Query, source: LyricsSource) -> PathBuf {
+    let key = match query
+        .spotify_track_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => format!("id-{id}"),
+        None => cache_key(query),
+    };
+    cache_dir.join(format!("{key}-{}.json", source.cache_slug()))
 }
 
 fn read_cache(path: &PathBuf) -> Option<Option<Lyrics>> {
@@ -891,7 +1173,6 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
 mod tests {
     use super::*;
 
-    /// A local LRCLIB that gives each request, in turn, one of `answers`.
     async fn lrclib(
         answers: Vec<impl Into<String>>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -939,7 +1220,76 @@ mod tests {
             title: "Song".into(),
             album: "Album".into(),
             duration_ms: 120_000,
+            spotify_track_id: None,
         }
+    }
+
+    #[test]
+    fn quality_scores_follow_waterfall_ranking() {
+        let make = |kind, source| Lyrics {
+            kind,
+            source: Some(source),
+            synced: kind != LyricsKind::Plain,
+            ..Lyrics::default()
+        };
+        assert_eq!(make(LyricsKind::Line, LyricsSource::Local).quality_score(), 100);
+        assert!(
+            make(LyricsKind::Syllable, LyricsSource::SpicyLyrics).quality_score()
+                > make(LyricsKind::Syllable, LyricsSource::Amll).quality_score()
+        );
+        assert!(
+            make(LyricsKind::Syllable, LyricsSource::Amll).quality_score()
+                > make(LyricsKind::Syllable, LyricsSource::NetEase).quality_score()
+        );
+        assert!(
+            make(LyricsKind::Syllable, LyricsSource::NetEase).quality_score()
+                > make(LyricsKind::Syllable, LyricsSource::LrcLib).quality_score()
+        );
+        assert!(
+            make(LyricsKind::Syllable, LyricsSource::LrcLib).quality_score()
+                > make(LyricsKind::Line, LyricsSource::Spotify).quality_score()
+        );
+        assert!(
+            make(LyricsKind::Line, LyricsSource::Spotify).quality_score()
+                > make(LyricsKind::Line, LyricsSource::SpicyLyrics).quality_score()
+        );
+        assert!(
+            make(LyricsKind::Line, LyricsSource::SpicyLyrics).quality_score()
+                > make(LyricsKind::Line, LyricsSource::Amll).quality_score()
+        );
+        assert!(
+            make(LyricsKind::Line, LyricsSource::Amll).quality_score()
+                > make(LyricsKind::Line, LyricsSource::NetEase).quality_score()
+        );
+        assert!(
+            make(LyricsKind::Line, LyricsSource::NetEase).quality_score()
+                > make(LyricsKind::Line, LyricsSource::LrcLib).quality_score()
+        );
+        assert_eq!(make(LyricsKind::Plain, LyricsSource::LrcLib).quality_score(), 10);
+    }
+
+    #[test]
+    fn spicy_key_resolution_precedence() {
+        let root = std::env::temp_dir().join(format!("spotifast-spicy-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = root.join("config.json");
+        std::fs::write(&cfg, r#"{"spicyLyricsApiKey":"from-file"}"#).unwrap();
+
+        assert_eq!(
+            resolve_spicy_api_key_with("from-setting", Some("from-env"), &[cfg.clone()]),
+            Some(("from-setting".into(), SpicyKeyOrigin::Settings))
+        );
+        assert_eq!(
+            resolve_spicy_api_key_with("   ", Some("from-env"), &[cfg.clone()]),
+            Some(("from-env".into(), SpicyKeyOrigin::EnvVar))
+        );
+        assert_eq!(
+            resolve_spicy_api_key_with("", None, &[cfg]),
+            Some(("from-file".into(), SpicyKeyOrigin::LuckyMatchConfig))
+        );
+        assert_eq!(resolve_spicy_api_key_with("", None, &[]), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -1035,8 +1385,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Someone may upload a new song's words the day after it came out, so
-    /// a miss is asked again after a week while found words keep a month.
     #[tokio::test]
     async fn a_miss_is_asked_again_after_a_week() {
         let http = crate::http::plain_builder().no_proxy().build().unwrap();
@@ -1077,6 +1425,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lyrics.lines[0].text, "Uploaded since");
+        assert_eq!(lyrics.source, Some(LyricsSource::LrcLib));
         assert_eq!(server.await.unwrap(), ["/get"]);
         assert_eq!(read_cache(&path), Some(Some(lyrics)));
         std::fs::remove_dir_all(root).unwrap();
@@ -1122,24 +1471,15 @@ mod tests {
 
     #[test]
     fn a_featuring_is_cut_where_it_starts_whatever_the_case_costs() {
-        // The cut is found in a lower-cased copy and applied to the original,
-        // and lower casing is not always the same number of bytes. Turkish
-        // 'İ' grows by one byte, so every offset past it points one byte too
-        // far into the title, and the letters between are kept.
         assert_eq!(
             clean_title("\u{130}\u{130} feat. Someone"),
             "\u{130}\u{130}"
         );
         assert_eq!(clean_artist("\u{130}zel feat. Someone"), "\u{130}zel");
-
-        // Capital sharp s shrinks by one, so the offset points one byte SHORT
-        // -- and one byte short of the end of a character is a panic.
         assert_eq!(
             clean_title("\u{1e9e} caf\u{e9} feat. Someone"),
             "\u{1e9e} caf\u{e9}"
         );
-
-        // The ASCII case, which already worked, still does.
         assert_eq!(clean_title("Song feat. Someone"), "Song");
         assert_eq!(clean_title("Song ft. Someone"), "Song");
         assert_eq!(clean_artist("Artist featuring Other"), "Artist");
@@ -1161,14 +1501,10 @@ mod tests {
 
     #[test]
     fn a_featuring_after_a_dash_takes_the_dash_with_it() {
-        // Spotify writes some guests as "Title - feat. Guest". The space
-        // between the dash and the marker hid the dash from the trim, so the
-        // lookup asked LRCLIB for "Title -".
         assert_eq!(clean_title("Song - feat. Someone"), "Song");
         assert_eq!(clean_title("Song - ft. Someone"), "Song");
         assert_eq!(clean_title("Song - featuring Someone"), "Song");
         assert_eq!(clean_artist("Artist - feat. Guest"), "Artist");
-        // A dash that belongs to the title stays.
         assert_eq!(clean_title("Hyphen - Ated feat. Someone"), "Hyphen - Ated");
     }
 
@@ -1208,6 +1544,7 @@ mod tests {
             title: "Song".into(),
             album: String::new(),
             duration_ms: 200_000,
+            spotify_track_id: None,
         };
         let picked = pick(
             vec![
@@ -1262,7 +1599,6 @@ mod tests {
             words,
             [(18_890, "We're"), (19_250, "no"), (19_530, "strangers")]
         );
-        // The word a line opens with takes the line's own time.
         assert_eq!(lines[2].words[0].at_ms, 30_000);
         assert_eq!(&lines[2].text[..lines[2].word_end(0)].trim(), &"Plain");
     }
@@ -1275,7 +1611,6 @@ mod tests {
             |line: &Line| -> Vec<u32> { line.words.iter().map(|word| word.at_ms).collect() };
         assert_eq!(times(&lines[0]), vec![10_000, 11_000]);
         assert_eq!(times(&lines[1]), vec![70_000, 71_000]);
-        // Stamps may descend: the copy stamped earlier keeps its words with it.
         let lines = parse_lrc("[01:10][00:10]<01:10>one <01:11>two");
         assert_eq!(times(&lines[0]), vec![10_000, 11_000]);
         assert_eq!(times(&lines[1]), vec![70_000, 71_000]);
@@ -1287,7 +1622,6 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "");
         assert!(lines[0].words.is_empty());
-        // Stamps with only room between them are the same line.
         let lines = parse_lrc("[00:10] <00:10>  <00:11>");
         assert_eq!(lines[0].text, "");
         assert!(lines[0].words.is_empty());
@@ -1295,8 +1629,6 @@ mod tests {
 
     #[test]
     fn an_opener_that_never_closes_costs_one_pass() {
-        // A quadratic scan would spend minutes here; the parser stops each
-        // candidate at the next delimiter instead.
         let text = format!("{}>", "<".repeat(50_000));
         let lines = parse_lrc(&format!("[00:01]{text}"));
         assert_eq!(lines[0].text, text);
@@ -1305,7 +1637,6 @@ mod tests {
 
     #[test]
     fn a_stamp_past_the_millisecond_range_is_text() {
-        // 71583 minutes would be four billion milliseconds.
         let lines = parse_lrc("[00:01]one <71583:00>two");
         assert_eq!(lines[0].text, "one <71583:00>two");
         assert!(lines[0].words.is_empty());
@@ -1328,11 +1659,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             &path,
-            r#"{"version":0,"found":{"lines":[],"synced":false,"instrumental":false}}"#,
+            r#"{"version":2,"found":{"lines":[],"synced":false,"instrumental":false}}"#,
         )
         .unwrap();
         assert!(read_cache_contents(&path).is_none());
-        // The same answer in the shape this build writes is taken.
         std::fs::write(
             &path,
             format!(
@@ -1352,6 +1682,7 @@ mod tests {
             lines: parse_lrc("[00:05]a\n[00:10]b\n[00:15]c"),
             synced: true,
             instrumental: false,
+            ..Lyrics::default()
         };
         assert_eq!(lyrics.active_line(0), None);
         assert_eq!(lyrics.active_line(5_000), Some(0));
@@ -1361,6 +1692,7 @@ mod tests {
             lines: vec![Line::default()],
             synced: false,
             instrumental: false,
+            ..Lyrics::default()
         };
         assert_eq!(plain.active_line(5_000), None);
     }

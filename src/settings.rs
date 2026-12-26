@@ -455,6 +455,16 @@ pub struct Settings {
     /// MilkDrop rather than the cover's art behind full screen lyrics.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lyrics_milkdrop: bool,
+    /// Optional Spicy Lyrics API key (never logged). Falls back to
+    /// `SPICY_LYRICS_API_KEY` env var and local LuckyMatch `config.json`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub spicy_lyrics_api_key: String,
+    /// Show transliteration/romanization beneath lyrics lines when available.
+    #[serde(default = "default_true")]
+    pub lyrics_romanization: bool,
+    /// Show background vocal sub-lines beneath main lyrics lines when available.
+    #[serde(default = "default_true")]
+    pub lyrics_background_vocals: bool,
     /// The MilkDrop window's size in logical points, when not full-screen.
     pub milkdrop_size: [f32; 2],
     /// Which proxy to use. Older files without this field stay on `system`.
@@ -587,6 +597,9 @@ impl Default for Settings {
             milkdrop_fullscreen: false,
             milkdrop_panel_height: 232,
             lyrics_milkdrop: false,
+            spicy_lyrics_api_key: String::new(),
+            lyrics_romanization: true,
+            lyrics_background_vocals: true,
             milkdrop_size: crate::milkdrop::DEFAULT_SIZE,
             proxy_mode: ProxyMode::System,
             proxy: String::new(),
@@ -597,6 +610,10 @@ impl Default for Settings {
             proxy_password_legacy: false,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_buffer_ms() -> u32 {

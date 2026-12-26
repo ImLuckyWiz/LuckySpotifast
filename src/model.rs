@@ -1583,6 +1583,8 @@ pub enum Action {
     FollowLyrics,
     PauseLyricsFollow,
     RetryLyrics,
+    SelectLyricsSource(Option<crate::lyrics::LyricsSource>),
+    RefreshLyrics,
     ToggleDevicesPopup,
     /// Ask GitHub for the latest release and report the result to the user.
     CheckForUpdates,

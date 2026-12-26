@@ -228,6 +228,10 @@ rand = "0.9"
 open = "5"
 percent-encoding = "2"
 urlencoding = "2"
+# AMLL TTML lyrics XML parsing (src/lyrics/ttml.rs).
+roxmltree = "0.21"
+# Offline Chinese pinyin romanization for lyrics (src/lyrics/romanize.rs).
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 jiff = "1.0"
 mdns-sd = "0.21"
 unicode-bidi = "0.3"

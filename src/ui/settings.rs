@@ -2452,6 +2452,100 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     }
 
+    let lyrics_section = gettext(locale, "Lyrics");
+    let spicy_status = match crate::lyrics::resolve_spicy_api_key(&app.settings.spicy_lyrics_api_key)
+    {
+        Some((_, crate::lyrics::SpicyKeyOrigin::Settings)) => {
+            "Active from Spotifast settings. Never logged."
+        }
+        Some((_, crate::lyrics::SpicyKeyOrigin::EnvVar)) => {
+            "Active from SPICY_LYRICS_API_KEY. Never logged."
+        }
+        Some((_, crate::lyrics::SpicyKeyOrigin::LuckyMatchConfig)) => {
+            "Active from local LuckyMatch config.json. Never logged."
+        }
+        None => "Optional. Enables Spicy Lyrics syllable timing; also reads SPICY_LYRICS_API_KEY or LuckyMatch config.json.",
+    };
+    let lyrics_rows = [
+        RowText::new("Spicy Lyrics API key", spicy_status),
+        RowText::new(
+            "Romanization / transliteration",
+            "Show transliterated or romanized text beneath lyrics lines when available.",
+        ),
+        RowText::new(
+            "Background vocals",
+            "Show background vocal sub-lines beneath the main lyric line.",
+        ),
+    ];
+    if section_matches(&needle, &lyrics_section, &lyrics_rows) {
+        any_visible = true;
+        section(ui, &palette, &lyrics_section, |ui| {
+            filtered_row(ui, &palette, &needle, &lyrics_section, &lyrics_rows[0], |ui| {
+                let show_id = egui::Id::unique("spicy-lyrics-key-visible");
+                let mut show_key = ui
+                    .data(|data| data.get_temp::<bool>(show_id))
+                    .unwrap_or(false);
+                ui.horizontal(|ui| {
+                    let response = Frame::new()
+                        .fill(palette.surface)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            widgets::text_edit(
+                                ui,
+                                locale,
+                                egui::TextEdit::singleline(&mut app.settings.spicy_lyrics_api_key)
+                                    .id(egui::Id::unique("spicy-lyrics-api-key"))
+                                    .password(!show_key)
+                                    .hint_text(
+                                        egui::RichText::new("API key").color(palette.dim),
+                                    )
+                                    .font(theme::regular(13.0))
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(200.0),
+                            )
+                        })
+                        .inner;
+                    if response.changed() {
+                        changed = true;
+                    }
+                    let icon = if show_key { Icon::EyeOff } else { Icon::Eye };
+                    let tip = if show_key { "Hide API key" } else { "Show API key" };
+                    if theme::icon_button(ui, icon, 16.0, palette.secondary, palette.text, tip)
+                        .clicked()
+                    {
+                        show_key = !show_key;
+                        ui.data_mut(|data| data.insert_temp(show_id, show_key));
+                    }
+                });
+            });
+            filtered_row(ui, &palette, &needle, &lyrics_section, &lyrics_rows[1], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    "Romanization / transliteration",
+                    &mut app.settings.lyrics_romanization,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+            });
+            filtered_row(ui, &palette, &needle, &lyrics_section, &lyrics_rows[2], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    "Background vocals",
+                    &mut app.settings.lyrics_background_vocals,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+            });
+        });
+    }
+
     let updates = gettext(locale, "Updates");
     let update_checks = gettext(locale, "Automatic update checks");
     let update_automatically_label = gettext(locale, "Update automatically");

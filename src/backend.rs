@@ -1097,8 +1097,15 @@ pub struct LyricsRequest {
     pub uri: String,
     pub query: crate::lyrics::Query,
     /// The local file a `spotify:local:` track plays from, whose own
-    /// lyrics come before LRCLIB's.
+    /// lyrics come before remote providers.
     pub local_file: Option<std::path::PathBuf>,
+    /// Resolved Spicy Lyrics API key (never logged).
+    pub spicy_api_key: Option<String>,
+    /// When `Some`, fetch this specific provider directly instead of running
+    /// the automatic waterfall.
+    pub target_source: Option<crate::lyrics::LyricsSource>,
+    /// Bypass the disk cache when refreshing lyrics.
+    pub force_refresh: bool,
 }
 
 pub enum Event {
@@ -1199,10 +1206,15 @@ pub enum Event {
         manual: bool,
         result: Result<Option<crate::updates::Release>, String>,
     },
-    /// Track lyrics, or `None` when unavailable.
+    /// Track lyrics update (streaming or final), or `None` when unavailable.
     Lyrics {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
+        /// True when the update must replace the currently shown lyrics
+        /// (e.g. manual source switch or forced refresh).
+        replace: bool,
+        /// True when the request/waterfall has completed.
+        finished: bool,
     },
     /// The account's playlist tree, folders and all, and which of its
     /// playlists take songs from this account.
@@ -5395,32 +5407,141 @@ impl Worker {
         let cache_dir = self.dirs.lyrics_cache_dir();
         let engine = self.engine.clone();
         tokio::spawn(async move {
-            // A local file's own words go first, then Spotify's: they
-            // follow the recording exactly. Everything else, a signed-out
-            // session included, falls back to LRCLIB.
-            let own = match request.local_file {
-                Some(file) => tokio::task::spawn_blocking(move || crate::local_tags::lyrics(&file))
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
-            let exact = match own {
-                Some(found) => Some(found),
-                None => spotify_lyrics(engine, &request.uri, &cache_dir).await,
-            };
-            let result = match exact {
-                Some(found) => Ok(Some(found)),
-                None => match http {
-                    Ok(http) => crate::lyrics::fetch(&http, &cache_dir, &request.query)
+            // Manual provider fetch (bypasses waterfall short-circuits).
+            if let Some(target) = request.target_source {
+                let result = match target {
+                    crate::lyrics::LyricsSource::Local => match request.local_file {
+                        Some(file) => tokio::task::spawn_blocking(move || {
+                            let mut found = crate::local_tags::lyrics(&file)?;
+                            found.source = Some(crate::lyrics::LyricsSource::Local);
+                            crate::lyrics::populate_romanization(&mut found);
+                            Some(found)
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        None => None,
+                    }
+                    .map_or(Ok(None), |found| Ok(Some(found))),
+                    crate::lyrics::LyricsSource::Spotify => {
+                        let mut found = spotify_lyrics_opt(
+                            engine,
+                            &request.uri,
+                            &cache_dir,
+                            request.force_refresh,
+                        )
+                        .await;
+                        if let Some(l) = found.as_mut() {
+                            l.source = Some(crate::lyrics::LyricsSource::Spotify);
+                            crate::lyrics::populate_romanization(l);
+                        }
+                        Ok(found)
+                    }
+                    other => match http {
+                        Ok(http) => crate::lyrics::fetch_for_source(
+                            &http,
+                            &crate::lyrics::WaterfallEndpoints::default(),
+                            &cache_dir,
+                            &request.query,
+                            other,
+                            request.spicy_api_key.as_deref(),
+                            request.force_refresh,
+                        )
                         .await
                         .map_err(|error| format!("{error:#}")),
-                    Err(error) => Err(error),
+                        Err(error) => Err(error),
+                    },
+                };
+                let _ = events.send(Event::Lyrics {
+                    uri: request.uri,
+                    result,
+                    replace: true,
+                    finished: true,
+                });
+                waker.wake();
+                return;
+            }
+
+            // Local files always win over remote providers.
+            if let Some(file) = request.local_file
+                && let Some(mut found) =
+                    tokio::task::spawn_blocking(move || crate::local_tags::lyrics(&file))
+                        .await
+                        .ok()
+                        .flatten()
+            {
+                found.source = Some(crate::lyrics::LyricsSource::Local);
+                crate::lyrics::populate_romanization(&mut found);
+                let _ = events.send(Event::Lyrics {
+                    uri: request.uri,
+                    result: Ok(Some(found)),
+                    replace: true,
+                    finished: true,
+                });
+                waker.wake();
+                return;
+            }
+
+            let http = match http {
+                Ok(http) => http,
+                Err(error) => {
+                    let _ = events.send(Event::Lyrics {
+                        uri: request.uri,
+                        result: Err(error),
+                        replace: false,
+                        finished: true,
+                    });
+                    waker.wake();
+                    return;
+                }
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let forward_events = events.clone();
+            let forward_waker = waker.clone();
+            let forward_uri = request.uri.clone();
+            let forwarder = tokio::spawn(async move {
+                let mut sent_any = false;
+                while let Some(found) = rx.recv().await {
+                    sent_any = true;
+                    let _ = forward_events.send(Event::Lyrics {
+                        uri: forward_uri.clone(),
+                        result: Ok(Some(found)),
+                        replace: false,
+                        finished: false,
+                    });
+                    forward_waker.wake();
+                }
+                sent_any
+            });
+
+            let uri_for_spotify = request.uri.clone();
+            let cache_for_spotify = cache_dir.clone();
+            let waterfall_res = crate::lyrics::run_waterfall(
+                &http,
+                &crate::lyrics::WaterfallEndpoints::default(),
+                &cache_dir,
+                &request.query,
+                request.spicy_api_key.as_deref(),
+                request.force_refresh,
+                |force| {
+                    spotify_lyrics_opt(engine, &uri_for_spotify, &cache_for_spotify, force)
                 },
+                tx,
+            )
+            .await;
+
+            let sent_any = forwarder.await.unwrap_or(false);
+            let final_result = match waterfall_res {
+                Ok(()) => Ok(None),
+                Err(error) if !sent_any => Err(error),
+                Err(_) => Ok(None),
             };
             let _ = events.send(Event::Lyrics {
                 uri: request.uri,
-                result,
+                result: final_result,
+                replace: false,
+                finished: true,
             });
             waker.wake();
         });
@@ -7220,21 +7341,33 @@ fn settle<T>(result: Result<T, session_reads::Failure>) -> Option<ApiResult<T>> 
 /// Spotify's transcription of the track, when the local session can ask for
 /// one. Answers are cached like LRCLIB's, "none" included; `None` falls
 /// back to LRCLIB.
+#[cfg(test)]
 async fn spotify_lyrics(
     engine: Option<Arc<Engine>>,
     uri: &str,
     cache_dir: &std::path::Path,
+) -> Option<crate::lyrics::Lyrics> {
+    spotify_lyrics_opt(engine, uri, cache_dir, false).await
+}
+
+async fn spotify_lyrics_opt(
+    engine: Option<Arc<Engine>>,
+    uri: &str,
+    cache_dir: &std::path::Path,
+    force_refresh: bool,
 ) -> Option<crate::lyrics::Lyrics> {
     let id = uri.strip_prefix("spotify:track:")?;
     // Answers from before the request named the cover are kept only for what
     // they found: nearly all their "none"s were the request's doing.
     let path = cache_dir.join(format!("spotify-v2-{id}.json"));
     let before = cache_dir.join(format!("spotify-{id}.json"));
-    if let Some(cached) = crate::lyrics::cached(&path) {
-        return cached;
-    }
-    if let Some(Some(found)) = crate::lyrics::cached(&before) {
-        return Some(found);
+    if !force_refresh {
+        if let Some(cached) = crate::lyrics::cached(&path) {
+            return cached;
+        }
+        if let Some(Some(found)) = crate::lyrics::cached(&before) {
+            return Some(found);
+        }
     }
     let found_before = || {
         crate::lyrics::previously_found(&path).or_else(|| crate::lyrics::previously_found(&before))

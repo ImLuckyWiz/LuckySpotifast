@@ -1062,6 +1062,12 @@ pub struct App {
     lyrics_retry_at: Option<Instant>,
     /// `Loaded(None)` when no lyrics are available.
     pub lyrics: Loadable<Option<crate::lyrics::Lyrics>>,
+    /// Discovered lyrics keyed by source for the current track (`lyrics_uri`).
+    pub available_lyrics: HashMap<crate::lyrics::LyricsSource, crate::lyrics::Lyrics>,
+    /// User-selected lyrics source override (`None` = Auto best quality).
+    pub pinned_lyrics_source: Option<crate::lyrics::LyricsSource>,
+    /// True while the multi-source lyrics waterfall is still running.
+    pub lyrics_waterfall_active: bool,
     /// Whether the panel follows the current line. Manual scrolling disables
     /// it until Follow is used or the track changes.
     pub lyrics_following: bool,
@@ -1903,6 +1909,9 @@ impl App {
             lyrics_retries: 0,
             lyrics_retry_at: None,
             lyrics: Loadable::NotLoaded,
+            available_lyrics: HashMap::new(),
+            pinned_lyrics_source: None,
+            lyrics_waterfall_active: false,
             lyrics_following: true,
             lyrics_line_shown: None,
             show_devices: false,
@@ -3834,12 +3843,52 @@ impl App {
                     }
                     Err(error) => log::warn!("rootlist unavailable: {error}"),
                 },
-                Event::Lyrics { uri, result } => {
+                Event::Lyrics {
+                    uri,
+                    result,
+                    replace,
+                    finished,
+                } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
-                        self.lyrics = match result {
-                            Ok(found) => Loadable::Loaded(found),
-                            Err(error) => self.lyrics_failed(error, Instant::now()),
-                        };
+                        if finished {
+                            self.lyrics_waterfall_active = false;
+                        }
+                        match result {
+                            Ok(Some(found)) => {
+                                if let Some(source) = found.source {
+                                    self.available_lyrics.insert(source, found.clone());
+                                }
+                                let should_show = if replace {
+                                    true
+                                } else if let Some(pinned) = self.pinned_lyrics_source {
+                                    found.source == Some(pinned)
+                                } else {
+                                    match &self.lyrics {
+                                        Loadable::Loaded(Some(existing)) => {
+                                            found.quality_score() > existing.quality_score()
+                                        }
+                                        _ => true,
+                                    }
+                                };
+                                if should_show {
+                                    self.lyrics = Loadable::Loaded(Some(found));
+                                }
+                            }
+                            Ok(None) => {
+                                let has_lyrics =
+                                    matches!(self.lyrics, Loadable::Loaded(Some(_)));
+                                if replace || (finished && !has_lyrics) {
+                                    self.lyrics = Loadable::Loaded(None);
+                                }
+                            }
+                            Err(error) => {
+                                let has_lyrics =
+                                    matches!(self.lyrics, Loadable::Loaded(Some(_)));
+                                if replace || (finished && !has_lyrics) {
+                                    self.lyrics = self.lyrics_failed(error, Instant::now());
+                                }
+                            }
+                        }
                     }
                 }
                 Event::PlaylistCache {
@@ -5482,16 +5531,24 @@ impl App {
         if self.lyrics_uri.as_deref() != Some(now.uri.as_str()) {
             self.lyrics_retries = 0;
             self.lyrics_retry_at = None;
+            self.available_lyrics.clear();
+            self.pinned_lyrics_source = None;
         }
         self.lyrics_uri = Some(now.uri.clone());
         self.lyrics_following = true;
         self.lyrics_line_shown = None;
         if now.is_episode || self.offline {
+            self.lyrics_waterfall_active = false;
             self.lyrics = Loadable::Loaded(None);
             return;
         }
         self.lyrics = Loadable::Loading;
+        self.lyrics_waterfall_active = true;
         let local_file = self.local_file(&now.uri).map(std::path::Path::to_path_buf);
+        let spotify_track_id = now.uri.strip_prefix("spotify:track:").map(str::to_string);
+        let spicy_api_key =
+            crate::lyrics::resolve_spicy_api_key(&self.settings.spicy_lyrics_api_key)
+                .map(|(k, _)| k);
         self.backend.send(Command::Lyrics(Box::new(LyricsRequest {
             uri: now.uri,
             query: crate::lyrics::Query {
@@ -5503,8 +5560,12 @@ impl App {
                 title: now.title,
                 album: now.album_name,
                 duration_ms: now.duration_ms,
+                spotify_track_id,
             },
             local_file,
+            spicy_api_key,
+            target_source: self.pinned_lyrics_source,
+            force_refresh: false,
         })));
     }
 
@@ -17135,6 +17196,104 @@ impl App {
                 self.lyrics_retries = 0;
                 self.request_lyrics();
             }
+            Action::SelectLyricsSource(source) => {
+                self.pinned_lyrics_source = source;
+                self.lyrics_line_shown = None;
+                match source {
+                    None => {
+                        if let Some(best) = self
+                            .available_lyrics
+                            .values()
+                            .max_by_key(|l| l.quality_score())
+                            .cloned()
+                        {
+                            self.lyrics = Loadable::Loaded(Some(best));
+                        } else {
+                            self.request_lyrics();
+                        }
+                    }
+                    Some(src) => {
+                        if let Some(cached) = self.available_lyrics.get(&src).cloned() {
+                            self.lyrics = Loadable::Loaded(Some(cached));
+                        } else if let Some(now) = self.now_playing()
+                            && !now.is_episode
+                            && !self.offline
+                        {
+                            self.lyrics_uri = Some(now.uri.clone());
+                            self.lyrics = Loadable::Loading;
+                            self.lyrics_waterfall_active = true;
+                            let local_file =
+                                self.local_file(&now.uri).map(std::path::Path::to_path_buf);
+                            let spotify_track_id =
+                                now.uri.strip_prefix("spotify:track:").map(str::to_string);
+                            let spicy_api_key = crate::lyrics::resolve_spicy_api_key(
+                                &self.settings.spicy_lyrics_api_key,
+                            )
+                            .map(|(k, _)| k);
+                            self.backend.send(Command::Lyrics(Box::new(LyricsRequest {
+                                uri: now.uri,
+                                query: crate::lyrics::Query {
+                                    artist: now
+                                        .artists
+                                        .first()
+                                        .map(|artist| artist.name.clone())
+                                        .unwrap_or_default(),
+                                    title: now.title,
+                                    album: now.album_name,
+                                    duration_ms: now.duration_ms,
+                                    spotify_track_id,
+                                },
+                                local_file,
+                                spicy_api_key,
+                                target_source: Some(src),
+                                force_refresh: false,
+                            })));
+                        }
+                    }
+                }
+            }
+            Action::RefreshLyrics => {
+                if let Some(src) = self.pinned_lyrics_source {
+                    self.available_lyrics.remove(&src);
+                } else {
+                    self.available_lyrics.clear();
+                }
+                if let Some(now) = self.now_playing()
+                    && !now.is_episode
+                    && !self.offline
+                {
+                    self.lyrics_uri = Some(now.uri.clone());
+                    self.lyrics_retries = 0;
+                    self.lyrics_retry_at = None;
+                    self.lyrics_line_shown = None;
+                    self.lyrics = Loadable::Loading;
+                    self.lyrics_waterfall_active = true;
+                    let local_file = self.local_file(&now.uri).map(std::path::Path::to_path_buf);
+                    let spotify_track_id =
+                        now.uri.strip_prefix("spotify:track:").map(str::to_string);
+                    let spicy_api_key =
+                        crate::lyrics::resolve_spicy_api_key(&self.settings.spicy_lyrics_api_key)
+                            .map(|(k, _)| k);
+                    self.backend.send(Command::Lyrics(Box::new(LyricsRequest {
+                        uri: now.uri,
+                        query: crate::lyrics::Query {
+                            artist: now
+                                .artists
+                                .first()
+                                .map(|artist| artist.name.clone())
+                                .unwrap_or_default(),
+                            title: now.title,
+                            album: now.album_name,
+                            duration_ms: now.duration_ms,
+                            spotify_track_id,
+                        },
+                        local_file,
+                        spicy_api_key,
+                        target_source: self.pinned_lyrics_source,
+                        force_refresh: true,
+                    })));
+                }
+            }
             Action::ToggleDevicesPopup => {
                 self.show_devices = !self.show_devices;
                 if self.show_devices {
@@ -21204,11 +21363,12 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: Some(i * 5000),
                         text: format!("Autoscroll lyric line {i}"),
-                        words: Vec::new(),
+                        ..Default::default()
                     })
                     .collect(),
                 synced: true,
                 instrumental: false,
+                ..Default::default()
             }));
             if let Some(remote) = &mut app.remote {
                 remote.state.is_playing = false;
@@ -37521,11 +37681,12 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: None,
                         text: format!("Untimed lyric line {i}"),
-                        words: Vec::new(),
+                        ..Default::default()
                     })
                     .collect(),
                 synced: false,
                 instrumental: false,
+                ..Default::default()
             }))
         };
 
@@ -37668,11 +37829,12 @@ mod tests {
                         .map(|i| crate::lyrics::Line {
                             at_ms: Some(i * 2500),
                             text: format!("Timed lyric line {i}"),
-                            words: Vec::new(),
+                            ..Default::default()
                         })
                         .collect(),
                     synced: true,
                     instrumental: false,
+                    ..Default::default()
                 }));
                 app.lyrics_following = true;
                 app.lyrics_line_shown = None;
@@ -37733,7 +37895,7 @@ mod tests {
         lines.extend((0..80).map(|i| crate::lyrics::Line {
             at_ms: Some(60_000 + i * 1000),
             text: format!("Later line {i}"),
-            words: Vec::new(),
+            ..Default::default()
         }));
         for fullscreen in [false, true] {
             let mut app = headless_app();
@@ -37763,6 +37925,7 @@ mod tests {
                 lines: lines.clone(),
                 synced: true,
                 instrumental: false,
+                ..Default::default()
             }));
 
             let mut time = 0.0;
