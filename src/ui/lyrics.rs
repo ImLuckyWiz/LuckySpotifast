@@ -231,8 +231,12 @@ fn word_until(
     }
 }
 
-/// How often a word that is filling is drawn again.
-const FILL_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+/// How often a word that is filling is drawn again (~60 FPS while sweeping).
+const FILL_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Subtle upward lift (in logical points) applied to a syllable while its
+/// color sweeps across it, matching LuckyMatch's karaoke feel.
+const SWEEP_LIFT: f32 = 1.5;
 
 /// How long until `line` looks different at `position_ms`: a frame while a
 /// word fills, the time to the next word before it starts, and `None` once
@@ -332,13 +336,106 @@ struct Filling {
     bright: Color32,
 }
 
-/// The line laid out word by word, each word taking `bright` as the song
-/// reaches it and `quiet` before, so the line fills as it is sung, the way
-/// Spotify's does. `until_ms` is when the next line starts, which ends the
-/// last word. `None` for lyrics that time whole lines, or for a line that
-/// reads right to left, where the words would have to be reordered in runs
-/// of their own.
-fn sung_galley(
+/// A syllable/word-timed line prepared for LuckyMatch-style horizontal wipe
+/// rendering: `base` paints completed words bright and unstarted/sweeping words
+/// quiet, while `bright` is painted over `base` clipped left-to-right across
+/// each actively sweeping span in `sweeps`.
+struct SungLine {
+    base: std::sync::Arc<egui::Galley>,
+    bright: Option<std::sync::Arc<egui::Galley>>,
+    sweeps: Vec<(usize, usize, f32)>,
+}
+
+fn scaled_sung(sung: SungLine, scale: f32) -> SungLine {
+    SungLine {
+        base: scaled(sung.base, scale),
+        bright: sung.bright.map(|galley| scaled(galley, scale)),
+        sweeps: sung.sweeps,
+    }
+}
+
+/// Shifts the vertices (and glyph baseline) of any glyph whose source byte
+/// offset (`cluster`) falls inside an actively sweeping span upward by `lift`.
+fn lift_sweeping_glyphs(
+    galley: &mut std::sync::Arc<egui::Galley>,
+    sweeps: &[(usize, usize, f32)],
+    lift: f32,
+) {
+    if sweeps.is_empty() || lift == 0.0 {
+        return;
+    }
+    let galley = std::sync::Arc::make_mut(galley);
+    for placed in &mut galley.rows {
+        let row = std::sync::Arc::make_mut(&mut placed.row);
+        for glyph in &mut row.glyphs {
+            let byte = glyph.cluster as usize;
+            let sweeping = sweeps
+                .iter()
+                .any(|&(start, end, _)| byte >= start && byte < end);
+            if !sweeping || glyph.chr.is_whitespace() {
+                continue;
+            }
+            glyph.pos.y -= lift;
+            if !glyph.uv_rect.is_nothing() {
+                let first = glyph.first_vertex as usize;
+                let last = first + 4;
+                if let Some(quad) = row.visuals.mesh.vertices.get_mut(first..last) {
+                    for vertex in quad {
+                        vertex.pos.y -= lift;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes pixel-space horizontal clip rectangles for every actively sweeping
+/// span in `sweeps`, anchored at galley origin `origin`.
+fn sweep_clip_rects(
+    galley: &egui::Galley,
+    sweeps: &[(usize, usize, f32)],
+    origin: egui::Pos2,
+) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    let pad_top = SWEEP_LIFT * 2.0 + 2.0;
+    let pad_bottom = 2.0;
+    for &(start, end, fill) in sweeps {
+        let fill = fill.clamp(0.0, 1.0);
+        if fill <= 0.0 {
+            continue;
+        }
+        for placed in &galley.rows {
+            let mut x_min = f32::INFINITY;
+            let mut x_max = f32::NEG_INFINITY;
+            for glyph in &placed.row.glyphs {
+                let byte = glyph.cluster as usize;
+                if byte < start || byte >= end || glyph.chr.is_whitespace() {
+                    continue;
+                }
+                x_min = x_min.min(glyph.pos.x);
+                x_max = x_max.max(glyph.max_x());
+            }
+            if !x_min.is_finite() || x_max <= x_min {
+                continue;
+            }
+            let left = origin.x + placed.pos.x + x_min;
+            let right = left + (x_max - x_min) * fill;
+            let top = origin.y + placed.pos.y - pad_top;
+            let bottom = origin.y + placed.pos.y + placed.row.size.y + pad_bottom;
+            rects.push(Rect::from_min_max(pos2(left, top), pos2(right, bottom)));
+        }
+    }
+    rects
+}
+
+/// The line laid out word by word for a horizontal karaoke sweep: completed
+/// words take `bright`, unstarted words stay `quiet`, and words currently
+/// being sung are swept left-to-right from `quiet` to `bright`. `until_ms` is
+/// when the next line starts, which ends the last word. `None` for lyrics that
+/// time whole lines, or for a line that reads right to left, where the words
+/// would have to be reordered in runs of their own.
+#[allow(clippy::too_many_arguments)]
+fn sung_line(
     painter: &egui::Painter,
     line: &crate::lyrics::Line,
     until_ms: Option<u32>,
@@ -346,42 +443,51 @@ fn sung_galley(
     font: egui::FontId,
     wrap_width: f32,
     colours: Filling,
-) -> Option<std::sync::Arc<egui::Galley>> {
+    lift_active: bool,
+) -> Option<SungLine> {
     if line.words.is_empty() || crate::bidi::is_rtl(&line.text) {
         return None;
     }
-    let mut job = egui::text::LayoutJob::default();
-    job.halign = if line.opposite_aligned {
+    let halign = if line.opposite_aligned {
         Align::Max
     } else {
         Align::Min
     };
-    job.wrap.max_width = wrap_width;
-    job.wrap.break_anywhere = false;
+    let mut base_job = egui::text::LayoutJob::default();
+    base_job.halign = halign;
+    base_job.wrap.max_width = wrap_width;
+    base_job.wrap.break_anywhere = false;
+
     let reduced = crate::motion::reduced(painter.ctx());
+    let mut sweeps = Vec::new();
     let mut starts = 0;
     for (index, word) in line.words.iter().enumerate() {
         let until = line.word_end(index).min(line.text.len()).max(starts);
         let at = word.at_ms;
         let next = word_until(line, index, until_ms, reduced);
         let piece = line.text.get(starts..until)?;
-        job.append(
+        let fill = word_fill(at, next, position_ms);
+        let base_color = if fill >= 1.0 {
+            colours.bright
+        } else {
+            if fill > 0.0 && !piece.trim().is_empty() {
+                sweeps.push((starts, until, fill));
+            }
+            colours.quiet
+        };
+        base_job.append(
             piece,
             0.0,
             egui::TextFormat {
                 font_id: font.clone(),
-                color: blend(
-                    colours.quiet,
-                    colours.bright,
-                    word_fill(at, next, position_ms),
-                ),
+                color: base_color,
                 ..Default::default()
             },
         );
         starts = until;
     }
     if starts < line.text.len() {
-        job.append(
+        base_job.append(
             &line.text[starts..],
             0.0,
             egui::TextFormat {
@@ -391,7 +497,66 @@ fn sung_galley(
             },
         );
     }
-    Some(painter.layout_job(job))
+
+    let mut base = painter.layout_job(base_job);
+    let bright = if sweeps.is_empty() {
+        None
+    } else {
+        let mut bright_job = egui::text::LayoutJob::default();
+        bright_job.halign = halign;
+        bright_job.wrap.max_width = wrap_width;
+        bright_job.wrap.break_anywhere = false;
+        bright_job.append(
+            &line.text,
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: colours.bright,
+                ..Default::default()
+            },
+        );
+        let mut bright_galley = painter.layout_job(bright_job);
+        if lift_active && !reduced {
+            lift_sweeping_glyphs(&mut base, &sweeps, SWEEP_LIFT);
+            lift_sweeping_glyphs(&mut bright_galley, &sweeps, SWEEP_LIFT);
+        }
+        Some(bright_galley)
+    };
+    Some(SungLine {
+        base,
+        bright,
+        sweeps,
+    })
+}
+
+/// Paints a `SungLine`, clipping the `bright` overlay horizontally across each
+/// actively sweeping word/syllable so the color wipes left-to-right.
+fn paint_sung_line(ui: &mut egui::Ui, sung: SungLine, sense: Sense) -> egui::Response {
+    if sung.bright.is_none() || sung.sweeps.is_empty() {
+        return ui.add(egui::Label::new(sung.base).sense(sense));
+    }
+    let size = sung.base.size();
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let origin = pos2(
+            rect.min.x - sung.base.rect.min.x,
+            rect.min.y - sung.base.rect.min.y,
+        );
+        painter.galley(origin, sung.base.clone(), Color32::TRANSPARENT);
+        if let Some(bright) = &sung.bright {
+            let outer_clip = ui.clip_rect();
+            for clip in sweep_clip_rects(bright, &sung.sweeps, origin) {
+                let clipped = outer_clip.intersect(clip);
+                if clipped.is_positive() {
+                    painter
+                        .with_clip_rect(clipped)
+                        .galley(origin, bright.clone(), Color32::TRANSPARENT);
+                }
+            }
+        }
+    }
+    response
 }
 
 fn lyrics_source_menu(app: &mut App, ui: &mut egui::Ui, palette: &theme::Palette) {
@@ -690,7 +855,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                 };
                 let avail_w = ui.available_width();
                 let next_at = lyrics.lines.get(index + 1).and_then(|line| line.at_ms);
-                let sung = sung_galley(
+                let sung = sung_line(
                     ui.painter(),
                     line,
                     next_at,
@@ -701,11 +866,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                         quiet,
                         bright: color,
                     },
+                    is_active,
                 );
                 let response = ui
                     .with_layout(Layout::top_down(align), |ui| {
-                        let resp = if let Some(galley) = sung {
-                            ui.add(egui::Label::new(galley).sense(sense))
+                        let resp = if let Some(sung) = sung {
+                            paint_sung_line(ui, sung, sense)
                         } else if crate::bidi::is_rtl(text) {
                             let galley = crate::bidi::layout(
                                 ui.painter(),
@@ -740,7 +906,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                             let bg_quiet = quiet.gamma_multiply(0.85);
                             let bg_bright = color.gamma_multiply(0.82);
                             for bg in &line.background {
-                                if let Some(bg_galley) = sung_galley(
+                                if let Some(bg_sung) = sung_line(
                                     ui.painter(),
                                     bg,
                                     next_at,
@@ -751,8 +917,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                                         quiet: bg_quiet,
                                         bright: bg_bright,
                                     },
+                                    false,
                                 ) {
-                                    ui.add(egui::Label::new(bg_galley).sense(Sense::hover()));
+                                    paint_sung_line(ui, bg_sung, Sense::hover());
                                 } else {
                                     ui.add(egui::Label::new(
                                         egui::RichText::new(&bg.text)
@@ -1598,7 +1765,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 // is still on a line, so it must not reach the backdrop.
                 let sense = Sense::click();
                 let next_at = lyrics.lines.get(index + 1).and_then(|line| line.at_ms);
-                let galley = sung_galley(
+                let sung = sung_line(
                     ui.painter(),
                     line,
                     next_at,
@@ -1609,12 +1776,27 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                         quiet,
                         bright: color,
                     },
-                )
-                .unwrap_or_else(|| {
-                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None)
-                });
-                let galley = scaled(galley, scale);
-                let center = ui.cursor().top() + galley.size().y * 0.5;
+                    is_active,
+                );
+                let (rendered_size, sung_scaled, plain_galley) = if let Some(sung) = sung {
+                    let sung = scaled_sung(sung, scale);
+                    (sung.base.size(), Some(sung), None)
+                } else {
+                    let galley = scaled(
+                        crate::bidi::layout(
+                            ui.painter(),
+                            text,
+                            font,
+                            color,
+                            wrap,
+                            usize::MAX,
+                            None,
+                        ),
+                        scale,
+                    );
+                    (galley.size(), None, Some(galley))
+                };
+                let center = ui.cursor().top() + rendered_size.y * 0.5;
                 let edge = ((center - viewport.top()).min(viewport.bottom() - center)
                     / (size * 2.0))
                     .clamp(0.0, 1.0);
@@ -1628,7 +1810,11 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                     .scope(|ui| {
                         ui.multiply_opacity(edge_opacity);
                         ui.with_layout(Layout::top_down(align), |ui| {
-                            let resp = ui.add(egui::Label::new(galley).sense(sense));
+                            let resp = if let Some(sung) = sung_scaled {
+                                paint_sung_line(ui, sung, sense)
+                            } else {
+                                ui.add(egui::Label::new(plain_galley.unwrap()).sense(sense))
+                            };
                             if app.settings.lyrics_romanization
                                 && let Some(roman) = line.transliterated.as_deref()
                                 && !roman.trim().is_empty()
@@ -1647,7 +1833,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                                 let bg_quiet = quiet.gamma_multiply(0.85);
                                 let bg_bright = color.gamma_multiply(0.82);
                                 for bg in &line.background {
-                                    if let Some(bg_galley) = sung_galley(
+                                    if let Some(bg_sung) = sung_line(
                                         ui.painter(),
                                         bg,
                                         next_at,
@@ -1658,8 +1844,9 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                                             quiet: bg_quiet,
                                             bright: bg_bright,
                                         },
+                                        false,
                                     ) {
-                                        ui.add(egui::Label::new(bg_galley).sense(Sense::hover()));
+                                        paint_sung_line(ui, bg_sung, Sense::hover());
                                     } else {
                                         ui.add(egui::Label::new(
                                             egui::RichText::new(&bg.text)
@@ -2102,5 +2289,95 @@ mod tests {
             super::unsynced_scroll_center(top, height, viewport, 0, 0),
             None
         );
+    }
+
+    #[test]
+    fn sung_line_sweeps_horizontally_and_lifts_only_active_word() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let line = crate::lyrics::Line {
+            at_ms: Some(1_000),
+            text: "Hello world".into(),
+            words: vec![
+                crate::lyrics::Word {
+                    at_ms: 1_000,
+                    start: 0,
+                    end_ms: Some(2_000),
+                    is_part_of_word: false,
+                },
+                crate::lyrics::Word {
+                    at_ms: 2_000,
+                    start: 6,
+                    end_ms: Some(3_000),
+                    is_part_of_word: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let colours = super::Filling {
+            quiet: egui::Color32::from_gray(100),
+            bright: egui::Color32::WHITE,
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = crate::theme::bold(24.0);
+            // Mid-way through "world" (50%): "Hello " is finished, "world" is sweeping.
+            let mid = super::sung_line(
+                ui.painter(),
+                &line,
+                Some(4_000),
+                2_500,
+                font.clone(),
+                400.0,
+                colours,
+                true,
+            )
+            .unwrap();
+            assert_eq!(mid.sweeps.len(), 1);
+            assert_eq!(mid.sweeps[0].0, 6);
+            assert!((mid.sweeps[0].2 - 0.5).abs() < 1e-4);
+            let bright = mid.bright.as_ref().expect("sweeping line has bright overlay");
+
+            // Check that glyphs in "Hello" stayed at baseline and glyphs in "world" lifted.
+            let glyphs = &mid.base.rows[0].row.glyphs;
+            let hello_y = glyphs
+                .iter()
+                .find(|g| g.cluster == 0)
+                .unwrap()
+                .pos
+                .y;
+            let world_y = glyphs
+                .iter()
+                .find(|g| g.cluster == 6)
+                .unwrap()
+                .pos
+                .y;
+            assert!((hello_y - (world_y + super::SWEEP_LIFT)).abs() < 0.01);
+
+            // Clip rect grows monotonically with progress.
+            let origin = egui::pos2(10.0, 20.0);
+            let r25 = super::sweep_clip_rects(bright, &[(6, 11, 0.25)], origin)[0];
+            let r75 = super::sweep_clip_rects(bright, &[(6, 11, 0.75)], origin)[0];
+            assert!((r25.left() - r75.left()).abs() < 0.01);
+            assert!(r75.width() > r25.width() * 2.5);
+
+            // Once all words have finished, no second overlay galley is needed.
+            let done = super::sung_line(
+                ui.painter(),
+                &line,
+                Some(4_000),
+                3_500,
+                font,
+                400.0,
+                colours,
+                true,
+            )
+            .unwrap();
+            assert!(done.sweeps.is_empty());
+            assert!(done.bright.is_none());
+        });
+        output.textures_delta.clear();
     }
 }
